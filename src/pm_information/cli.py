@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import __version__
 from . import config as config_mod
@@ -647,14 +648,112 @@ def cmd_routes(ctx: Context) -> int:
 
 def cmd_wallets_export(ctx: Context) -> int:
     from .x.search import to_csv
-    rows = wallets_mod.extract(ctx.store().iter_docs(), ctx.cfg)
+    docs = list(ctx.store().iter_docs())
+    rows = wallets_mod.extract(docs, ctx.cfg)
     bad = [r["wallet"] for r in rows if not wallets_mod.is_wallet(r["wallet"])]
     out = Path(ctx.args.out) if ctx.args.out else ctx.out / "wallets" / "wallet_mentions.csv"
     write_atomic(out, to_csv(rows, wallets_mod.FIELDS))
     say(f"钱包 {len({r['wallet'] for r in rows})} 个，出处 {len(rows)} 条。文件：{out}")
     if bad:
         raise CheckFailed(f"有 {len(bad)} 个地址格式无效")
+    if ctx.args.expand_links or ctx.args.resolve_profiles:
+        _wallet_leads(ctx, docs, rows, out.parent)
     return EXIT_OK
+
+
+def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path) -> None:
+    """短链接 → 个人主页 → 钱包。只读公开内容，不用登录；结果写进缓存，下次不再问。"""
+    from .x.search import to_csv
+    wcfg = ctx.cfg.get("wallets") or {}
+    exclude = {str(a).lower() for a in wcfg.get("exclude") or []}
+    limit = ctx.args.max_links if ctx.args.max_links is not None else int(wcfg.get("max_links", 500))
+    if limit < 0:
+        raise UsageError("--max-links 不能是负数")
+    gap = float(wcfg.get("min_interval_seconds", 0.3))
+    search_url = str(wcfg.get("profile_search_url") or "https://gamma-api.polymarket.com/public-search")
+    http = ctx.http({"t.co": gap, urlsplit(search_url).netloc: gap})
+    cache_path = folder / "link_cache.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    links_cache: dict = cache.get("links") if isinstance(cache.get("links"), dict) else {}
+    handles_cache: dict = cache.get("handles") if isinstance(cache.get("handles"), dict) else {}
+
+    shorts = wallets_mod.short_links(docs)
+    todo = [u for u in shorts if u not in links_cache]
+    new = failed = 0
+    last_error = ""
+    for link in todo[:limit]:
+        try:
+            links_cache[link] = wallets_mod.expand(http, link) or ""
+            new += 1
+        except NetworkError as exc:                        # 失败的不进缓存，下次再试
+            failed += 1
+            last_error = str(exc)
+    left = max(len(todo) - limit, 0)
+    say(f"短链接 {len(shorts)} 个：新展开 {new} 个，用缓存 {len(shorts) - len(todo)} 个，失败 {failed} 个"
+        + (f"，还有 {left} 个没有展开（--max-links {limit}）" if left else ""))
+
+    # 个人主页：短链接指向的，加上正文里直接写出来的
+    found: dict[str, dict] = {}
+    sources = [(links_cache.get(link) or "", link, holders) for link, holders in shorts.items()]
+    sources += [(url, "", holders) for url, holders in wallets_mod.direct_profile_links(docs).items()]
+    for target, short, holders in sources:
+        ref = wallets_mod.profile_ref(target) if target else None
+        if not ref:
+            continue
+        kind, value = ref
+        entry = found.setdefault(f"{kind}:{value.lower()}", {"kind": kind, "value": value, "wallet": "", "status": "",
+                                                              "profile_url": target, "short_link": short, "docs": []})
+        entry["docs"] += [d for d in holders if all(d is not x for x in entry["docs"])]
+    counts = {"resolved": 0, "not_found": 0, "ambiguous": 0, "failed": 0}
+    for entry in found.values():
+        if entry["kind"] == "wallet":
+            entry["wallet"], entry["status"] = entry["value"], "wallet_in_link"
+        elif not ctx.args.resolve_profiles:
+            entry["status"] = "handle_not_resolved"
+        else:
+            key = entry["value"].lower()
+            hit = handles_cache.get(key)
+            if not isinstance(hit, dict):
+                try:
+                    wallet, status = wallets_mod.resolve_handle(http, search_url, entry["value"])
+                except NetworkError as exc:
+                    wallet, status, last_error = None, "failed", str(exc)
+                hit = {"wallet": wallet or "", "status": status}
+                if status != "failed":
+                    handles_cache[key] = hit
+            entry["wallet"], entry["status"] = hit["wallet"], hit["status"]
+            counts[hit["status"]] = counts.get(hit["status"], 0) + 1
+        if entry["wallet"] in exclude:                     # 合约地址不是钱包
+            entry["wallet"], entry["status"] = "", "excluded"
+    write_atomic(cache_path, json.dumps({"links": links_cache, "handles": handles_cache}, ensure_ascii=False, indent=1,
+                                        sort_keys=True))
+    profiles = sorted(found.values(), key=lambda e: (e["kind"], e["value"].lower()))
+    handles = [e for e in profiles if e["kind"] == "handle"]
+    line = f"个人主页 {len(profiles)} 个：链接里直接带地址的 {len(profiles) - len(handles)} 个，用户名 {len(handles)} 个"
+    if handles and ctx.args.resolve_profiles:
+        line += (f"（查到钱包 {counts['resolved']} 个，没查到 {counts['not_found']} 个，同名多个 {counts['ambiguous']} 个"
+                 + (f"，查询失败 {counts['failed']} 个" if counts["failed"] else "") + "）")
+    elif handles:
+        line += "（加 --resolve-profiles 可以把用户名换成钱包地址）"
+    say(line)
+    leads = wallets_mod.build_leads(text_rows, profiles)
+    write_atomic(folder / "profile_links.csv", to_csv(
+        [{"profile_url": e["profile_url"], "handle": e["value"] if e["kind"] == "handle" else "", "wallet": e["wallet"],
+          "status": e["status"], "short_link": e["short_link"],
+          "source_url": wallets_mod._source(e["docs"][0]) if e["docs"] else ""} for e in profiles],
+        wallets_mod.PROFILE_FIELDS))
+    write_atomic(folder / "wallet_leads.csv", to_csv(leads, wallets_mod.LEAD_FIELDS))
+    unique = sorted({r["wallet"] for r in leads})
+    write_atomic(folder / "wallet_leads.txt", "".join(w + "\n" for w in unique))
+    by_via = {v: len({r["wallet"] for r in leads if r["via"] == v}) for v in ("text", "link", "profile")}
+    say(f"钱包线索 {len(unique)} 个（正文里写明的 {by_via['text']}，主页链接里带地址的 {by_via['link']}，按用户名查到的 "
+        f"{by_via['profile']}；同一个钱包可能有几种来源）。文件：{folder / 'wallet_leads.csv'}（另有 wallet_leads.txt、"
+        "profile_links.csv）")
+    if todo[:limit] and new == 0 and failed:
+        raise NetworkError(f"短链接一个也没有展开（{failed} 个都失败）：{last_error}")
 
 
 # ---------------------------------------------------------------- github
@@ -923,8 +1022,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="输出路径（Markdown）")
     p.set_defaults(func=cmd_routes)
     w = sub.add_parser("wallets", help="钱包清单").add_subparsers(dest="w_cmd", required=True, metavar="子命令")
-    p = w.add_parser("export", help="提取 0x 地址 → wallet_mentions.csv")
+    p = w.add_parser("export", help="提取 0x 地址 → wallet_mentions.csv；加 --expand-links 再找出短链接背后的钱包")
     p.add_argument("--out", help="输出路径（CSV）")
+    p.add_argument("--expand-links", action="store_true",
+                   help="联网：把帖子里的 t.co 短链接展开（只读第一跳），认出 Polymarket 个人主页 → wallet_leads.csv")
+    p.add_argument("--resolve-profiles", action="store_true",
+                   help="联网：再用 Polymarket 公开的用户搜索把主页的用户名换成钱包地址（隐含 --expand-links）")
+    p.add_argument("--max-links", type=int, default=None, metavar="N", help="这次最多新展开多少个短链接（默认见配置 wallets.max_links）")
     p.set_defaults(func=cmd_wallets_export)
     return ap
 

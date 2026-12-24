@@ -82,14 +82,16 @@ class Http:
 
     def request(self, method: str, url: str, *, params: Any = None, headers: dict | None = None,
                 json: Any = None, retry_statuses: frozenset[int] | set[int] = RETRY_STATUSES,
-                retry_network: bool = True) -> httpx.Response:
+                retry_network: bool = True, follow_redirects: bool | None = None) -> httpx.Response:
+        """follow_redirects=False：只读第一跳（展开短链接时用，不去访问它指向的网站）；不写就按客户端默认（跟随）。"""
         host = urlsplit(url).netloc
+        extra = {} if follow_redirects is None else {"follow_redirects": follow_redirects}
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             self._throttle(host)
             try:
                 self.requests_made += 1
-                resp = self._client.request(method, url, params=params, headers=headers, json=json)
+                resp = self._client.request(method, url, params=params, headers=headers, json=json, **extra)
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_exc = exc
                 log.debug("网络错误 %s %s: %s", method, redact(url), redact(exc))

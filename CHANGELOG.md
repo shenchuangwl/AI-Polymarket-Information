@@ -22,6 +22,11 @@
 - 新配置：`x.search_source`、`[x.cli]`、`[x.cli.remote_queries]`、`[x.collect]`。新环境变量：`TWITTER_AUTH_TOKEN`、`TWITTER_CT0`
   （只有用 twitter-cli 时需要）、`PM_INFO_NO_AGENT_REACH`。README 的“配置与环境变量”一节给出完整清单：用途、从哪里得到、放在哪里、是否必填。
 - 验证脚本 `scripts/verify_newstd.py` 增加 `--x-backend auto|opencli|twitter-cli`（默认 `off`）和可选步骤 `x-cli-search`。
+- `pm-info wallets export --expand-links / --resolve-profiles / --max-links N`：钱包线索。帖子里很少直接写钱包地址，多数是放一个
+  指向 Polymarket 个人主页的 `t.co` 短链接。新参数把短链接展开（只读第一跳，不访问目标网站），认出个人主页；链接里带地址的直接采用，
+  是用户名的用 Polymarket 公开的用户搜索按名字查，只有恰好一个同名用户时才采用。输出 `wallet_leads.csv`（`wallet` 列可直接作为
+  数据项目筛选的候选清单）、`wallet_leads.txt`、`profile_links.csv`，查询结果缓存在 `link_cache.json`。不加这些参数时行为和输出不变、不联网。
+  新配置：`wallets.max_links`、`wallets.min_interval_seconds`、`wallets.profile_search_url`。
 
 ### 功能优化
 - 本地资料库：完整度相同时按适配器决定保留哪一份（`html` = `api` > `cli` > `oembed`）。之后用默认适配器再存一遍，截断版不再覆盖已有的全文。

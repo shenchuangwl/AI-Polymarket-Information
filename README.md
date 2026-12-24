@@ -14,7 +14,7 @@
   - `api`：调用 X 官方 API（需要令牌，按量计费），完整度 `full`。
   - `cli`（可选，默认不用）：通过本机已安装的第三方命令行工具，用你自己已登录的 X 会话读取，只读。
 - **检索与核对**：按关键词检索帖子（按周期参数化：5 分钟或 15 分钟涨跌市场），逐条检查链接能否打开。来源有三种：自己整理的链接清单、官方 API、可选的本机会话后端。
-- **定时采集与要点清单**（`pm-info x collect`，可选）：按检索词和账号采集最近的帖子，去重、去噪、归类、按互动排序，输出一份只含摘录和链接的清单。做法迁移自同一作者的开源项目 x-hotspots-daily。
+- **定时采集与要点清单**（`pm-info x collect`，可选）：按检索词和账号采集最近的帖子，去重、去噪、归类、按互动排序，输出一份只含摘录和链接的清单。做法迁移自同一作者的开源项目 [x-hotspots-daily](https://github.com/shenchuangwl/x-hotspots-daily)。
 - **写入 Notion**：固定的页面顺序，遵守接口限制，限速、续写、重复执行不新建页面；`--dry-run` 只输出将要发送的内容。
 - **证据包**：把资料库里的每段文字变成带编号的证据；检查整合文档的每条结论都有出处、数字对得上。
 - **策略路线归类**（A 配对成本到期套利、B 配对成本加提前退出、C 挂单做市与返佣）和**钱包地址清单**（`wallet_mentions.csv`）。
@@ -339,6 +339,23 @@ $ pm-info wallets export
 钱包 1 个，出处 1 条。文件：out/wallets/wallet_mentions.csv
 ```
 
+帖子里很少直接写钱包地址，更常见的是放一个指向 Polymarket 个人主页的短链接。加上 `--expand-links`、`--resolve-profiles` 可以把这些线索也找出来（要联网，只读公开内容，不用登录）：
+
+```console
+$ pm-info wallets export --resolve-profiles
+钱包 4 个，出处 5 条。文件：out/wallets/wallet_mentions.csv
+短链接 258 个：新展开 258 个，用缓存 0 个，失败 0 个
+个人主页 57 个：链接里直接带地址的 8 个，用户名 49 个（查到钱包 44 个，没查到 4 个，同名多个 0 个，查询失败 1 个）
+钱包线索 55 个（正文里写明的 4，主页链接里带地址的 8，按用户名查到的 44；同一个钱包可能有几种来源）。文件：out/wallets/wallet_leads.csv（另有 wallet_leads.txt、profile_links.csv）
+```
+
+（上面的数字来自 2026-12-24 的一次真实运行：先用 `x search --source cli --save all` 存了 234 条帖子。）
+
+- `--expand-links`：对资料库里每个 `t.co` 短链接发一次请求，只读第一跳指向哪里，不去访问它指向的网站。指向 `polymarket.com/profile/<地址>` 或 `polymarket.com/@<地址>-<数字>` 的，地址就在链接里。
+- `--resolve-profiles`（隐含上一项）：指向 `polymarket.com/@<用户名>` 的，用 Polymarket 公开的用户搜索按名字查；只有恰好一个名字完全相同的用户时才采用它的钱包地址，没有或不止一个都不猜，原样记在 `profile_links.csv` 的 `status` 列（`resolved`、`not_found`、`ambiguous`、`failed`）。
+- 展开和查询的结果存在 `out/wallets/link_cache.json`，再执行不会重复请求；失败的不进缓存，下次接着试。`--max-links N` 限制一次新展开多少个。
+- `wallet_leads.csv` 的 `wallet` 列可以直接交给数据项目做筛选的候选清单。线索只说明“有人在帖子里提到过这个钱包”，是否真的盈利要用成交数据核实。
+
 - 路线规则在 `routes.toml`（包内默认，可用配置覆盖）：每条规则是一个正则，命中计权重，得分达到阈值才归入。`X` 不是策略路线，用来放钱包线索、工具发布这类内容。归类表会列出每份资料命中的规则和原文片段。
 - `wallet_mentions.csv` 的列：`wallet, source_url, source_type, author, published_at, context, first_seen_at`。只收 0x（或 0X）开头的 40 位地址，统一成小写；交易哈希、已知合约地址、区块浏览器 `/token/` 和 `/tx/` 链接里的地址不会混进来。这个文件可以直接交给 AI-Polymarket-Data 作为候选钱包清单。
 
@@ -403,7 +420,7 @@ https://x.com/Polymarket/status/2022343906168623112
 | `pm-info github report [--baseline 文件] [--baseline-label 名称] [--audit-notes 文件]` | 生成报告 |
 | `pm-info evidence build [--out 文件]` / `evidence check 文档 [--evidence 文件]` | 证据包与引用检查 |
 | `pm-info routes [--out 文件]` | 策略路线归类 |
-| `pm-info wallets export [--out 文件]` | 钱包清单 |
+| `pm-info wallets export [--out 文件] [--expand-links] [--resolve-profiles] [--max-links N]` | 钱包清单；后三个参数联网找出短链接和个人主页背后的钱包 |
 
 退出码：`0` 成功；`1` 运行错误；`2` 参数错误或缺少前提（例如没有令牌、令牌被拒绝、输入文件不存在或不是 UTF-8、配置或规则文件写错、本机工具没装或没登录）；`3` 接口不可用（连不上、一直超时，对方返回 429、5xx，或本机工具被限流）；`4` 检查未通过或部分条目失败。
 
@@ -454,6 +471,8 @@ requirements = "my_requirements.toml"
 | `out/evidence/evidence.jsonl` | `id, doc_id, source_url, source_type, author, published_at, completeness, block_type, snippet` |
 | `out/routes/routes.md`、`routes.json` | 每份资料的主路线、全部路线、得分和依据 |
 | `out/wallets/wallet_mentions.csv` | `wallet, source_url, source_type, author, published_at, context, first_seen_at` |
+| `out/wallets/wallet_leads.csv` | `wallet, via, handle, profile_url, short_link, source_url, author, published_at`；`via` 是 `text`（正文里写明）、`link`（主页链接里带地址）或 `profile`（按用户名查到） |
+| `out/wallets/wallet_leads.txt`、`profile_links.csv`、`link_cache.json` | 去重后的钱包地址（每行一个）；每个个人主页的查询结果（`profile_url, handle, wallet, status, short_link, source_url`）；短链接和用户名的查询缓存 |
 | `out/github/` | 候选清单、原始采集记录（`raw/`）、评估结果和报告（见上文） |
 
 内容模型（`Document`）的主要字段：`doc_id`、`source_type`（`x_post` / `x_article` / `markdown`）、`url`、`status`、`adapter`、`completeness`（`full` / `partial`）、`title`、`author_name`、`author_handle`、`published_at`、`fetched_at`、`saved_at`、`cover`、`blocks`、`warnings`、`flags`、`source_sha256`。块的类型：`heading1/2/3`、`paragraph`、`bulleted`、`numbered`、`quote`、`code`、`image`、`video`、`gif`、`embedded_post`、`divider`、`unknown`。
