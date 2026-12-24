@@ -706,42 +706,49 @@ class CliBackend:
             doc.author_handle, doc.url = xurl.user, xurl.canonical
         if thread:
             doc.warnings.append("--thread 在 cli 适配器下暂不支持：只保存了这一条")
-        is_article = bool(_TCO_ONLY.fullmatch(text)) or bool(raw.get("articleText") or raw.get("articleTitle"))
-        if not is_article:
-            truncated = text.rstrip().endswith(("…", "..."))
-            doc.completeness = "full" if (text.strip() and not truncated) else "partial"
-            if truncated:
-                doc.flags.append("text_may_be_truncated")
-            if not text.strip():
-                doc.warnings.append("工具没有返回正文")
-            return doc
-        return self._with_article(doc, tool, pid, raw)
+        has_media = any(b.type in ("image", "video", "gif") for b in doc.blocks)
+        link_only = bool(_TCO_ONLY.fullmatch(text)) and not has_media     # 有媒体时，那个短链接指的是媒体
+        points_to_article = any("/article/" in str(u) for u in _list(raw.get("urls")))
+        if raw.get("articleText") or raw.get("articleTitle") or points_to_article or link_only:
+            title, body = self._article(tool, pid, raw)
+            if body:
+                media = [b for b in doc.blocks if b.type in ("image", "video", "gif")]
+                doc.source_type, doc.title = "x_article", title
+                doc.blocks = _paragraphs(body) + media
+                doc.completeness = "full"
+                doc.flags.append("order_unverified")       # 工具给的是纯文字：图文的先后顺序不知道，媒体统一放在文字之后
+                doc.extra = {**doc.extra, "command": f"{sub}+article"}
+                return doc
+            if link_only:
+                doc.completeness = "partial"
+                doc.flags.append("article_link_only")
+                doc.warnings.append("这是长文（Article）或纯链接帖，工具没有取到长文正文：只保存了短链接。"
+                                    "要完整内容，请在浏览器里打开帖子另存为 .mhtml，再用 --html 交给本工具")
+                return doc
+            doc.warnings.append("帖子里的链接指向一篇长文，没有取到它的正文：只保存了帖子本身")
+        truncated = text.rstrip().endswith(("…", "..."))
+        doc.completeness = "full" if ((text.strip() or has_media) and not truncated) else "partial"
+        if truncated:
+            doc.flags.append("text_may_be_truncated")
+        if not text.strip() and not has_media:
+            doc.warnings.append("工具没有返回正文")
+        return doc
 
-    def _with_article(self, doc: Document, tool: str, pid: str, raw: Mapping) -> Document:
+    def _article(self, tool: str, pid: str, raw: Mapping) -> tuple[str | None, str | None]:
+        """长文的（标题，正文）。条目里已经带着就直接用，否则再调用一次；取不到时正文是 None，不算出错。"""
         title, body = raw.get("articleTitle"), raw.get("articleText")
         if not (isinstance(body, str) and body.strip()):
             try:
                 got = self.call(tool, "article", post_id=pid)
-                first = got[0] if got else {}
-                title = first.get("title") or first.get("articleTitle")
-                body = first.get("content") or first.get("articleText")
             except (PostMissing, BackendError, SearchUnsupported) as exc:
                 log.debug("读长文失败：%s", exc)
-                body = None
+                return None, None
+            first = got[0] if got else {}
+            title = first.get("title") or first.get("articleTitle")
+            body = first.get("content") or first.get("articleText")
         if not (isinstance(body, str) and body.strip()):
-            doc.completeness = "partial"
-            doc.flags.append("article_link_only")
-            doc.warnings.append("这是长文（Article），但工具没有取到正文：只保存了短链接。"
-                                "要完整内容，请在浏览器里打开帖子另存为 .mhtml，再用 --html 交给本工具")
-            return doc
-        media = [b for b in doc.blocks if b.type in ("image", "video", "gif")]
-        doc.source_type = "x_article"
-        doc.title = str(title).strip() or None if title else None
-        doc.blocks = _paragraphs(body) + media
-        doc.completeness = "full"
-        doc.flags.append("order_unverified")               # 工具给的是纯文字：图文的先后顺序不知道，媒体统一放在文字之后
-        doc.extra = {**doc.extra, "command": f"{doc.extra.get('command')}+article"}
-        return doc
+            return None, None
+        return (str(title).strip() or None) if title else None, body
 
     # ---- doctor ----
     def doctor(self) -> tuple[str, str]:

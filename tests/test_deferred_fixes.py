@@ -244,7 +244,8 @@ def test_reasonable_overrides_still_load(tmp_path):
     f.write_text('[x]\nmax_cost_usd = 2\nmin_interval_seconds = 1\n[x.keywords]\n"1h" = ["polymarket crypto 1h"]\n'
                  '[timeframes."1h"]\nseconds = 3600\nlabel = "1 小时"\n[x.cli]\nmin_interval_seconds = 7.5\n'
                  '[x.cli.remote_queries]\n"5m" = ["a", "b"]\n[x.collect]\naccounts = ["Some_User"]\n'
-                 '[github.seeds]\nstrategy = []\n[my_own_section]\nanything = 1\n', encoding="utf-8")
+                 '[github.seeds]\nstrategy = []\n[my_own_section]\nanything = 1\n[general]\nmy_note = 5\n'
+                 '[github.confidence]\nmy_flag = true\n', encoding="utf-8")
     cfg = config.load_config(f)
     assert cfg["x"]["max_cost_usd"] == 2 and cfg["x"]["keywords"]["1h"] == ["polymarket crypto 1h"]
     assert cfg["x"]["cli"]["min_interval_seconds"] == 7.5 and cfg["github"]["seeds"]["strategy"] == []

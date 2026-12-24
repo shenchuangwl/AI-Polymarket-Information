@@ -466,3 +466,35 @@ def test_verification_step_drives_the_real_command_and_reports_counts_only(tmp_p
     monkeypatch.delenv("TWITTER_AUTH_TOKEN")
     ok, detail = mod.cli_search_step(tmp_path / "e", "twitter-cli", run=runner_for(X.FakeTools(installed=("twitter",))))
     assert ok is None and "登录" in detail["reason"]                                                      # 没登录：跳过
+
+
+def test_media_only_posts_are_not_mistaken_for_articles(tmp_path, capsys, monkeypatch):
+    """正文只有一个短链接、但带着媒体的帖子：短链接指的是媒体，不是长文，不能多调用一次去读长文。"""
+    link = "https://t.co/AbCdEf1234"
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "thread", X.out([X.oc_post(PID, link, url=URL, media_urls=[X.IMAGE], media_posters=[X.IMAGE])]))
+    code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path, tools, capsys)
+    assert code == 0 and tools.subs() == [("opencli", "thread")] and "完整度：full" in out.out
+    monkeypatch.setenv("TWITTER_AUTH_TOKEN", FAKE_AUTH)
+    monkeypatch.setenv("TWITTER_CT0", FAKE_CT0)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "tweet", X.tw_ok([X.tw_post(PID, "Read my long piece " + link,
+                                               urls=[f"http://x.com/i/article/{PID2}"])])).on(
+        "twitter", "article", X.tw_ok(X.tw_post(PID, link, articleTitle="Invented title", articleText="Body text.")))
+    code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path / "tw", tools, capsys)
+    assert code == 0 and tools.subs() == [("twitter", "tweet"), ("twitter", "article")]   # 链接指向长文：读长文
+    assert "x_article" in (tmp_path / "tw" / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8")
+
+
+def test_a_post_that_merely_links_to_an_article_stays_a_normal_post(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("TWITTER_AUTH_TOKEN", FAKE_AUTH)
+    monkeypatch.setenv("TWITTER_CT0", FAKE_CT0)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "tweet", X.tw_ok([X.tw_post(PID, "Worth reading, someone's long piece https://t.co/AbCdEf1234",
+                                               urls=[f"https://x.com/other_user/article/{PID2}"])])).on(
+        "twitter", "article", X.tw_err("not_found", "Twitter API error (HTTP 404): not an article"))
+    code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path, tools, capsys)
+    assert code == 0 and "完整度：full" in out.out and "长文" in out.out            # 读不到长文：照普通帖保存，并说明
+    saved = json.loads((tmp_path / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
+    assert saved["source_type"] == "x_post" and "article_link_only" not in saved["flags"]
+    assert "Worth reading" in json.dumps(saved)

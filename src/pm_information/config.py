@@ -42,6 +42,9 @@ def load_toml_resource(name: str) -> dict:
 REGEX_KEYS = {"pattern", "noise_pattern", "evidence_terms", "benign_hook_patterns", "dangerous_hook_patterns",
               "inline_hook_patterns", "sensitive_path_patterns", "exfil_patterns"}
 REGEX_TABLES = {"term_variants"}                           # 这些表里的每个值都是正则
+# 键由使用者自己起名的表：默认值里没有的键，按同一张表里其他键的类型检查。别的表里多出来的键不管
+OPEN_TABLES = {"timeframes", "files", "x.keywords", "x.term_variants", "x.cli.remote_queries", "github.replacements",
+               "github.queries.tf_terms", "github.malware.popular_packages"}
 _KINDS = ((bool, "布尔值（true / false）"), ((int, float), "数字"), (str, "字符串"), (list, "列表"), (Mapping, "表"))
 
 
@@ -56,12 +59,11 @@ def _same_kind(sample: Any, value: Any) -> bool:
 
 
 def check_types(sample: Any, value: Any, path: str, where: str) -> None:
-    """拿默认值当样子，检查使用者写的值是不是同一种类型。默认值里没有的键：同一张表的兄弟项类型一致时按兄弟项检查。"""
+    """拿默认值当样子，检查使用者写的值是不是同一种类型。默认值里没有的键只在 OPEN_TABLES 里的表中检查。"""
     if not _same_kind(sample, value):
         raise ConfigError(f"{where}的 {path} 应该是{_kind(sample)}，实际是{_kind(value)}")
     if isinstance(sample, Mapping):
-        kinds = {_kind(v) for v in sample.values()}
-        sibling = next(iter(sample.values())) if len(kinds) == 1 else None
+        sibling = next(iter(sample.values()), None) if path in OPEN_TABLES else None
         for key, item in value.items():
             if key in sample:
                 check_types(sample[key], item, f"{path}.{key}" if path else str(key), where)
