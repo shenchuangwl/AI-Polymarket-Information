@@ -32,6 +32,8 @@ MAX_BYTES = 1_000_000
 SENSITIVE_NAME = (r"(?i)^(?:credentials?|secrets?|tokens?|cookies?|notion_state|service[-_]?account[\w-]*)"
                   r"\.(?:json|ya?ml|toml|txt|ini|env)$|^id_(?:rsa|dsa|ecdsa|ed25519)$"
                   r"|\.(?:pem|key|p12|pfx|keystore|jks)$|^\.(?:npmrc|pypirc|netrc)$")
+# 编辑器的交换文件和备份文件：开着 .env 时留下的 ..env.swp 里有密钥原文，而它的名字不以 .env 开头
+EDITOR_LEFTOVER = r"^\..*\.sw[a-p]$|~$|^#.*#$"
 RULES = {
     "Notion 令牌": r"\b(?:ntn_|secret_)[A-Za-z0-9]{20,}",
     "API 令牌": r"\bsk-[A-Za-z0-9_-]{24,}|\bAIza[0-9A-Za-z_-]{35}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}",
@@ -115,6 +117,8 @@ def check_file(name: str, body: bytes) -> list[str]:
         problems.append(f"{name}: 环境变量文件")
     if re.search(SENSITIVE_NAME, path.name):
         problems.append(f"{name}: 敏感文件名")
+    if re.search(EDITOR_LEFTOVER, path.name):
+        problems.append(f"{name}: 编辑器交换或备份文件")
     if len(body) > MAX_BYTES:
         problems.append(f"{name}: 超过 {MAX_BYTES} 字节")
     if name == "scripts/check_repo.py":

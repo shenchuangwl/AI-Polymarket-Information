@@ -38,6 +38,8 @@
   （`*_PASSWORD=…`、`private_key: …` 等，占位符除外）、`Authorization: Bearer …` 行、AWS / Slack / JWT 等常见令牌、助记词、
   带连字符的 Notion 编号、采集工具原始输出的键名、`.out` / `.err` 文件、`credentials.json` 之类的敏感文件名；UTF-16 文件先转码再检查。
   没有任何标签的 64 位十六进制私钥仍然认不出（它和交易哈希长得一样）。
+- 上传检查和 `.gitignore` 都拦住编辑器的交换文件和备份文件（`.*.swp`、`*~`、`#…#`）：编辑器开着 `.env` 时留下的 `..env.swp` 里有密钥原文，
+  以前它的名字既不被忽略规则匹配，也不被“环境变量文件”规则匹配。
   后来又补了浏览器导出的 Cookie JSON（`name` / `value` 可以不在同一行）、Netscape 格式的 cookie 文件、`--auth-token 值` / `--ct0 值`、
   元组和列表的写法；`0x` 开头的长十六进制（签名、调用数据）不再报成“疑似 X ct0”；认不出的情况列在脚本开头的说明里。
 - 本机会话后端：传给第三方工具的环境变量再收紧，名字里带 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`COOKIE`、`CREDENTIAL`、`API_KEY`、

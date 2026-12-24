@@ -96,6 +96,15 @@ def test_sensitive_file_names_are_blocked(tmp_path, name):
     assert "credentials.py" not in res.stdout and "docs_secrets_notes.py" not in res.stdout
 
 
+@pytest.mark.parametrize("name", ["..env.swp", ".env.swo", "config/.local.toml.swp", ".README.md.swn", ".env~",
+                                  "notes/secrets.txt~", "#credentials.json#"])
+def test_editor_swap_and_backup_files_are_blocked(tmp_path, name):
+    """编辑器开着 .env 时留下的交换文件里有密钥原文，而它的名字既不以 .env 开头、也不在忽略规则里。"""
+    res = check(tmp_path, {name: "b0VIM 9.1\n", "src/swp.py": "x = 1\n", "docs/tilde~name.py": "y = 2\n"})
+    assert res.returncode == 1 and f"{name}: 编辑器交换或备份文件" in res.stdout
+    assert "swp.py" not in res.stdout and "tilde~name.py" not in res.stdout
+
+
 def test_x_login_cookies_in_browser_exports_cookie_files_and_command_lines_are_blocked(tmp_path):
     """浏览器导出的 JSON、Netscape 格式的 cookie 文件、命令行参数、元组和列表的写法：以前只有紧跟冒号或等号才拦。"""
     auth, ct0 = HEX[:10] * 4, HEX * 5                                    # 40 位和 80 位：不够长度规则的 96 位，只能靠名字认

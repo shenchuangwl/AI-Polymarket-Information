@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+# 编辑器的交换文件和备份文件（开着 .env 时会留下带密钥的副本）
+.*.sw[a-p]
+*~
+\#*\#
 /config/local.toml
 /config/*.local.toml
 /data/
