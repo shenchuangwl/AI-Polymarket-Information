@@ -2,7 +2,18 @@
 """提交前检查：只看 git 索引里的内容（即将提交的版本）。发现问题时退出码为 1，且不打印命中的值。
 
 正则用 re.ASCII：否则密钥紧跟在汉字后面时，\\b 不算边界，会漏检。
-UTF-16 的文件先转码再检查。认不出的情况：没有任何标签的 64 位十六进制私钥（它和交易哈希、条件编号长得一样）。"""
+UTF-16 的文件先转码再检查。
+
+认不出的情况（检查通过不等于一定没有问题）：
+- 没有任何标签的 64 位十六进制私钥：它和交易哈希、条件编号长得一样。
+- 采集工具的原始输出里没有标记键的那几种，例如 opencli 的长文输出只有 author / content / title / url 四个键；
+  写进 .py 文件的原始输出、转义后嵌在别的 JSON 字符串里的原始输出，也不拦。
+- “带标签的密钥或口令”只认 password、secret、private_key 这类标签，标签是 token、api_key 的不在其中
+  （常见服务的令牌靠各自的前缀规则认，没有固定前缀的认不出）。
+- 占位符词表很宽：值里含有 test、secret、your、example、sample 等字样的一律当成占位符放行，哪怕它是真的口令；
+  值里有 # 之类不在字符表里的符号时，只按符号前面那一段判断。
+- 没有 BOM、以中文为主的 UTF-16 文件：按 UTF-8 读，内容认不出来。
+- X 登录 Cookie 靠名字（auth_token、ct0）认；不带名字的只认 96 位以上的小写十六进制，更短的、大写的认不出。"""
 from __future__ import annotations
 
 import codecs
@@ -39,8 +50,10 @@ RULES = {
     "带密钥的节点地址": r"(?:infura\.io/v3|alchemy\.com/v2|quiknode\.pro)/[A-Za-z0-9_-]{16,}",
     "私钥": r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?i:private[_ ]?key)\w*[\"']?\s*[:=]\s*[\"']?(?:0x)?[0-9a-fA-F]{64}\b",
     "助记词": r"(?i)(?:mnemonic|seed(?:[ _-]?phrase)?|recovery[ _-]?phrase|助记词)\W{1,12}(?:[a-z]{3,8}[ ,]+){11,23}[a-z]{3,8}\b",
-    "X 登录 Cookie": r"(?i)(?:auth_?token|ct0)[\"']?\s*[:=]\s*[\"']?[0-9a-f]{32,}",
-    "疑似 X ct0（96 位以上十六进制）": r"(?<![0-9a-fA-F])[0-9a-f]{96,}(?![0-9a-fA-F])",
+    # 名字后面隔着几个分隔符就是值：auth_token: …、ct0=…、'auth_token', '…'、cookie 文件里的制表符、--auth-token …
+    "X 登录 Cookie": r"(?i)(?:auth[-_]?token|ct0)[\s:=,\"'\[\]()]{1,8}[0-9a-f]{32,}",
+    # 0x 开头的不算：那是链上的签名（130 位）或调用数据
+    "疑似 X ct0（96 位以上十六进制）": r"(?<![0-9a-fA-F])(?<!0[xX])[0-9a-f]{96,}(?![0-9a-fA-F])",
     "本机路径": r"(?<![\w.~-])/(?:home/[a-z]|Users/[A-Za-z]|data\d+/|tmp/claude-)|\b[A-Za-z]:\\\\?(?:Github|Users)",
     "Notion 页面链接": r"notion\.(?:so|com|site)/\S*[0-9a-f]{32}",
     "邮箱": r"\b[\w.+-]+@(?!users\.noreply\.github\.com|example\.|github\.com|mhtml\.blink)[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b",
@@ -53,6 +66,11 @@ LABELLED = re.compile(
 PLACEHOLDER = re.compile(r"(?i)^[<$%{*]|your|example|sample|dummy|fake|test|placeholder|change_?me|secret|passw|xxx|\.\.\.")
 # 第三方采集工具原始输出里才有的键名：这类文件带着别人的帖子和账号信息，不能提交（用 Python 现造的测试样例不算）
 RAW_OUTPUT = re.compile(r"\"(?:media_posters|createdAtLocal|profileImageUrl|retweetedBy|quoted_tweet)\"\s*:")
+# 浏览器导出的 Cookie（JSON）：同一个对象里 name 是 auth_token / ct0，value 是一长串十六进制。两个键常常不在同一行
+_HEX_VALUE = r"\"value\"\s*:\s*\"[0-9a-fA-F]{32,}\""
+_COOKIE_NAME = r"\"name\"\s*:\s*\"(?:auth_token|ct0)\""
+COOKIE_EXPORT = re.compile(_COOKIE_NAME + r"[^{}]{0,400}?" + _HEX_VALUE + "|" + _HEX_VALUE + r"[^{}]{0,400}?" + _COOKIE_NAME,
+                           re.ASCII)
 
 
 def git(*args: str) -> bytes:
@@ -101,7 +119,11 @@ def check_file(name: str, body: bytes) -> list[str]:
         problems.append(f"{name}: 超过 {MAX_BYTES} 字节")
     if name == "scripts/check_repo.py":
         return problems
-    for no, line in enumerate(decode(body).splitlines(), 1):
+    text = decode(body)
+    for m in COOKIE_EXPORT.finditer(text):                 # 报在值所在的那一行
+        value = re.search(_HEX_VALUE, m.group(0), re.ASCII)
+        problems.append(f"{name}:{text.count(chr(10), 0, m.start() + value.start()) + 1}: X 登录 Cookie")
+    for no, line in enumerate(text.splitlines(), 1):
         problems += [f"{name}:{no}: {label}" for label, rx in RULES.items() if re.search(rx, line, re.ASCII)]
         if labelled_secret(line, suffix in CODE_EXT):
             problems.append(f"{name}:{no}: 带标签的密钥或口令")

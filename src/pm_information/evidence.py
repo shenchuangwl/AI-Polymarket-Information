@@ -4,6 +4,8 @@ evidence build：把本地资料库里的每段文字变成一条带编号的证
 evidence check：检查整合文档里的每条结论都有证据编号、编号存在、结论里的数字能在所引片段里找到。
 
 证据编号是 E-<资料编号去掉符号>-<序号>，只取决于资料自己：资料库里多了、少了别的资料，已有的编号都不变。
+同一条帖子既单独存过、又作为引用帖嵌在别的资料里时，用单独存的那一份；嵌入的副本（常常是缩短的）不另出证据。
+只作为引用帖出现过、没有单独存过的帖子，用先遍历到的那份嵌入副本。
 升级前的旧式编号（资料编号的后 6 位）在只对应一份资料时仍然认。
 
 整合文档的写法约定：
@@ -45,9 +47,13 @@ def build(docs: Iterable[Document]) -> list[dict]:
     items: list[dict] = []
     used: dict[str, str] = {}
     seen_docs: set[str] = set()
-    for top in docs:
+    tops = list(docs)
+    stored = {top.doc_id for top in tops if top.status == "ok"}       # 单独存过的资料：它们的证据只从自己那一份出
+    for top in tops:
         for doc in top.iter_documents():
             if doc.doc_id in seen_docs or doc.status != "ok":
+                continue
+            if doc is not top and doc.doc_id in stored:    # 嵌在别处的副本：让给单独存的那一份，否则先遍历到谁就用谁
                 continue
             seen_docs.add(doc.doc_id)
             key = _doc_key(doc, used)

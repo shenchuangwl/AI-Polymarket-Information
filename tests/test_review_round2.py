@@ -1001,3 +1001,87 @@ def test_negative_max_links_is_rejected_before_anything_is_written(tmp_path, cap
     assert not wallet_file(tmp_path, "x").parent.exists()
     code, out = run(["wallets", "export", "--expand-links", "--max-links", "0"], tmp_path, capsys, transport=world)
     assert code == 0 and world.calls == [] and "还有 7 个没有展开" in out.out     # 0 是合法的：这次一个都不展开
+
+
+# ================================================================ 验证脚本、证据编号
+
+# ---------------------------------------------------------------- 8 验证脚本要真的核对命中的链接
+
+import importlib.util                                                             # noqa: E402
+
+from pm_information import evidence                                               # noqa: E402
+from pm_information.model import Block, Document, Span                            # noqa: E402
+
+PIDS = [str(1900000000000000300 + i) for i in range(4)]
+
+
+def verify_script():
+    spec = importlib.util.spec_from_file_location("verify_newstd", TC.ROOT / "scripts" / "verify_newstd.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_verify_step(tmp_path, capsys, answers: dict[str, int], posts: int = 4):
+    """跑验证脚本的 x-cli-search 步骤：后端（假的）返回 posts 条命中的帖子，嵌入接口按 answers（帖子编号 → 状态码）回答。"""
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "search", X.out([X.oc_post(pid, HIT) for pid in PIDS[:posts]]), X.out([]))
+
+    def embed(req):
+        pid = req.url.params["url"].rsplit("/", 1)[-1] if req.url.host == "publish.x.com" else ""
+        return httpx.Response(answers[pid]) if pid in answers else TC.world(req)
+
+    def fake_run(out, *args, env=None):
+        code = cli.main(["--out-dir", str(out), *args], transport=httpx.MockTransport(embed), sleep=lambda seconds: None,
+                        runner=tools, which=tools.which)
+        cap = capsys.readouterr()
+        return code, cap.out + cap.err
+    return verify_script().cli_search_step(tmp_path, "opencli", run=fake_run)
+
+
+@pytest.mark.parametrize("answers,passed,statuses", [
+    ({}, True, {"ok": 4}),
+    ({PIDS[0]: 404}, True, {"not_found": 1, "ok": 3}),
+    ({PIDS[0]: 404, PIDS[1]: 403}, True, {"not_found": 1, "unavailable": 1, "ok": 2}),          # 正好一半：还算通过
+    ({PIDS[0]: 404, PIDS[1]: 403, PIDS[2]: 404}, False, {"not_found": 2, "unavailable": 1, "ok": 1}),   # 超过一半核对不上
+    ({pid: 404 for pid in PIDS}, False, {"not_found": 4}),                                      # 一条 ok 都没有
+    ({pid: 403 for pid in PIDS}, False, {"unavailable": 4}),
+    ({PIDS[3]: 500}, False, {"error": 1, "ok": 3}),                                             # 有一条没核对成
+    ({pid: 500 for pid in PIDS}, False, {"error": 4}),
+])
+def test_verification_step_really_checks_the_links_it_found(tmp_path, capsys, answers, passed, statuses):
+    ok, detail = run_verify_step(tmp_path, capsys, answers)
+    assert ok is passed, detail
+    assert detail["link_statuses"] == statuses and detail["matched_posts"] == 4 and detail["exit_code"] == 0
+
+
+def test_verification_script_documents_the_link_check_rule():
+    text = (TC.ROOT / "scripts" / "verify_newstd.py").read_text(encoding="utf-8")
+    assert "至少一条 ok" in text and "不超过命中数的一半" in text
+
+
+# ---------------------------------------------------------------- 20 证据编号：单独存过的帖子优先于嵌在别处的副本
+
+def stored(doc_id: str, *texts: str, child: Document | None = None) -> Document:
+    blocks = [Block("paragraph", [Span(t)]) for t in texts]
+    if child is not None:
+        blocks.append(Block("embedded_post", child=child))
+    return Document(doc_id=doc_id, source_type="x_post", url=f"https://x.com/u/status/{doc_id}", author_handle="u",
+                    blocks=blocks)
+
+
+def test_a_stored_post_keeps_its_evidence_when_another_stored_post_quotes_it():
+    quoted = stored(PIDS[3], "first paragraph of the quoted post", "second paragraph with fee 7 percent", "third paragraph")
+    short_copy = stored(PIDS[3], "second paragraph with fee 7 percent")          # 引用它的帖子里带着的缩短版
+    quoting = stored(PIDS[2], "look at this", child=short_copy)
+    alone = {i["id"]: i["snippet"] for i in evidence.build([quoted])}
+    assert alone[f"E-{PIDS[3]}-001"] == "first paragraph of the quoted post" and len(alone) == 3
+    for docs in ([quoting, quoted], [quoted, quoting], iter([quoting, quoted])):  # 资料库按编号排序：引用它的排在前面
+        built = {i["id"]: i["snippet"] for i in evidence.build(docs)}
+        assert {k: v for k, v in built.items() if k.startswith(f"E-{PIDS[3]}-")} == alone
+        assert built[f"E-{PIDS[2]}-001"] == "look at this" and len(built) == 4
+
+
+def test_a_quoted_post_that_is_not_stored_on_its_own_still_gets_evidence():
+    quoting = stored(PIDS[2], "look at this", child=stored(PIDS[3], "only known as a quote"))
+    assert [i["id"] for i in evidence.build([quoting])] == [f"E-{PIDS[2]}-001", f"E-{PIDS[3]}-001"]
