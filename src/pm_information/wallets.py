@@ -1,4 +1,5 @@
-"""从资料库里提取钱包地址 → wallet_mentions.csv。交易哈希（64 位）和已知合约地址不会混进来。"""
+"""从资料库里提取钱包地址 → wallet_mentions.csv。交易哈希（64 位）、已知合约地址、
+区块浏览器 /token/ 和 /tx/ 链接里的地址不会混进来。0x 和 0X 开头的都认，统一成小写。"""
 
 from __future__ import annotations
 
@@ -8,7 +9,8 @@ from typing import Iterable, Mapping
 from .model import Document, now_iso
 
 FIELDS = ["wallet", "source_url", "source_type", "author", "published_at", "context", "first_seen_at"]
-_ADDR = re.compile(r"(?<![0-9A-Za-z])0x[0-9a-fA-F]{40}(?![0-9A-Za-z])")
+_ADDR = re.compile(r"(?<![0-9A-Za-z])0[xX][0-9a-fA-F]{40}(?![0-9A-Za-z])")
+_NOT_A_WALLET = re.compile(r"/(?:token|tx)/$", re.I)       # 区块浏览器的代币页、交易页：路径里的是合约地址或哈希
 
 
 def is_wallet(value: str) -> bool:
@@ -35,7 +37,7 @@ def extract(docs: Iterable[Document], cfg: Mapping | None = None) -> list[dict]:
             for text in _texts(doc):
                 for m in _ADDR.finditer(text):
                     wallet = m.group(0).lower()
-                    if wallet in exclude:
+                    if wallet in exclude or _NOT_A_WALLET.search(text[max(0, m.start() - 7):m.start()]):
                         continue
                     source = doc.url or f"local:{doc.extra.get('file_name', doc.doc_id)}"
                     key = (wallet, source)

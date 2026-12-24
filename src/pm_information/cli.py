@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -188,6 +189,8 @@ def _fetch_doc(ctx: Context, url: str, adapter: str, html: str | None, thread: b
         from .x.saved_html import SavedHtmlError, parse_saved_file
         if not html:
             raise UsageError("--adapter html 需要同时给出 --html <保存的网页文件>")
+        if not Path(html).is_file():
+            raise UsageError(f"找不到保存的网页文件：{html}")
         try:
             return parse_saved_file(html, target_id=xurl.post_id, thread=thread)
         except SavedHtmlError as exc:
@@ -271,6 +274,20 @@ def cmd_x_save(ctx: Context) -> int:
     return EXIT_OK
 
 
+def _read_links(path: str) -> list[str]:
+    """读链接清单。文件不存在、不是 UTF-8、是空的，都是使用者这边的问题（退出码 2）。"""
+    from .x.search import read_links
+    if not Path(path).is_file():
+        raise UsageError(f"找不到链接清单：{path}")
+    try:
+        links = read_links(path)
+    except UnicodeDecodeError as exc:
+        raise UsageError(f"链接清单不是 UTF-8 编码的文本文件：{path}") from exc
+    if not links:
+        raise UsageError(f"链接清单是空的：{path}")
+    return links
+
+
 def _raise_for_link_errors(checks: list) -> None:
     """链接检查的收尾：全部连不上是接口不可用（3）；只有一部分出错是部分失败（4）。"""
     errors = [c for c in checks if c.status == "error"]
@@ -281,10 +298,8 @@ def _raise_for_link_errors(checks: list) -> None:
 
 
 def cmd_x_batch(ctx: Context) -> int:
-    from .x.search import checks_csv, read_links, verify_links
-    links = read_links(ctx.args.file)
-    if not links:
-        raise UsageError(f"链接清单是空的：{ctx.args.file}")
+    from .x.search import checks_csv, verify_links
+    links = _read_links(ctx.args.file)
     store = ctx.store()
     out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "batch_results.csv"
     checks: list = []
@@ -307,10 +322,8 @@ def cmd_x_batch(ctx: Context) -> int:
 
 
 def cmd_x_verify(ctx: Context) -> int:
-    from .x.search import checks_csv, read_links, verify_links
-    links = read_links(ctx.args.file)
-    if not links:
-        raise UsageError(f"链接清单是空的：{ctx.args.file}")
+    from .x.search import checks_csv, verify_links
+    links = _read_links(ctx.args.file)
     out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "verify_links.csv"
     checks: list = []
     try:
@@ -376,9 +389,7 @@ def cmd_x_search(ctx: Context) -> int:
     if source == "cli":
         return _x_search_cli(ctx, queries, timeframe, variants, out)
     if source == "links":
-        links = xs.read_links(a.links)
-        if not links:
-            raise UsageError(f"链接清单是空的：{a.links}")
+        links = _read_links(a.links)
         rows, checks = xs.search_links(ctx.x_http(), links, queries, config_mod.get(cfg, "x.oembed_endpoint"), variants)
         write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
         checked = out.with_name(out.stem + "_links_checked.csv")
@@ -679,17 +690,23 @@ def cmd_github_search(ctx: Context) -> int:
     for f in a.seed_file or []:
         if not Path(f).is_file():
             raise UsageError(f"找不到候选池文件：{f}")
+    out = _github_dir(ctx) / "candidates.json"
+    http = ctx.http(max_wait=120.0)
     try:
-        result = run_search(ctx.http(max_wait=120.0), token, ctx.cfg, a.timeframe, a.seed_file)
+        result = run_search(http, token, ctx.cfg, a.timeframe, a.seed_file, sleep=ctx.sleep or http.wait)
     except json.JSONDecodeError as exc:                    # 要排在 ValueError 前面：它是 ValueError 的子类
         raise NetworkError("GitHub 搜索返回的不是 JSON（可能是网关的错误页），稍后再试") from exc
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
     except GitHubError as exc:
+        partial = getattr(exc, "partial", None)
+        if partial and partial["queries"]:                 # 前面的检索词已经有结果：先写下来再报错
+            write_atomic(out, json.dumps(partial, ensure_ascii=False, indent=1))
+            say(f"出错前已完成 {len(partial['queries'])} 个检索词，得到的 {len(partial['candidates'])} 个候选已写入"
+                f"（不完整，标了 partial）：{out}", err=True)
         if exc.status in (403, 429):
             raise NetworkError(f"{exc}（搜索额度用完，稍后再试，或设置 GITHUB_TOKEN）") from exc
         raise
-    out = _github_dir(ctx) / "candidates.json"
     write_atomic(out, json.dumps(result, ensure_ascii=False, indent=1))
     for q in result["queries"]:
         say(f"  [{q['category']}] {q['query']}：{q['results']} 个")
@@ -731,20 +748,41 @@ def cmd_github_collect(ctx: Context) -> int:
     return EXIT_OK
 
 
+MALWARE_VERDICTS = ("clean", "review", "fail")
+
+
+def _load_manual(path: str) -> dict:
+    """人工或 AI 的复核结论。写错的在这里就报参数错误：不能等评估做完、输出文件都改写了才发现。"""
+    if not Path(path).is_file():
+        raise UsageError(f"找不到复核文件：{path}")
+    shape = '{"owner/repo": {"malware_verdict": "clean", "reason": "…"}}'
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise UsageError(f"复核文件不是合法的 JSON（UTF-8）：{path}（{type(exc).__name__}）") from exc
+    if not isinstance(data, dict):
+        raise UsageError(f"复核文件的最外层应该是对象，写法：{shape}")
+    for name, entry in data.items():
+        if not isinstance(entry, dict):
+            raise UsageError(f"复核文件里 {name} 的值应该是对象，写法：{shape}")
+        verdict = entry.get("malware_verdict")
+        if verdict is not None and verdict not in MALWARE_VERDICTS:
+            raise UsageError(f"复核文件里 {name} 的结论 {str(verdict)[:30]!r} 不认识（可用：{'、'.join(MALWARE_VERDICTS)}）")
+        if not isinstance(entry.get("reason", ""), str):
+            raise UsageError(f"复核文件里 {name} 的 reason 应该是文字")
+    return data
+
+
 def cmd_github_evaluate(ctx: Context) -> int:
     from .github.report import evaluate_all, summary, write_evaluation
     a = ctx.args
+    manual = _load_manual(a.manual) if a.manual else {}
     cand = _load_candidates(ctx)
     records = _records_for(ctx, cand["candidates"])
     if not records:
         raise UsageError("还没有采集记录（先运行 pm-info github collect）")
     reqs = config_mod.load_named(ctx.cfg, "requirements", "requirements.toml")
     rules = config_mod.load_named(ctx.cfg, "routes", "routes.toml")
-    manual = {}
-    if a.manual:
-        if not Path(a.manual).is_file():
-            raise UsageError(f"找不到复核文件：{a.manual}")
-        manual = json.loads(Path(a.manual).read_text(encoding="utf-8"))
     timeframe = a.timeframe or cand.get("timeframe", "all")
     http = None if a.offline else ctx.http({"api.osv.dev": 0.2})
     focus = list(a.focus or [])
@@ -925,6 +963,9 @@ def main(argv: list[str] | None = None, transport=None, sleep=None, runner=None,
     except KeyboardInterrupt:
         print("已中断；已完成的部分保留在输出目录里，重新执行会接着做", file=sys.stderr)
         return EXIT_ERROR
+    except re.error as exc:                                # 程序自己的正则不会错：能走到这里的只有配置或规则文件里的
+        print(redact(f"参数错误：配置或规则文件里有写错的正则：{exc}（{str(exc.pattern)[:60]!r}）"), file=sys.stderr)
+        return EXIT_USAGE
     except OSError as exc:
         print(redact(f"文件读写出错：{exc}"), file=sys.stderr)
         return EXIT_ERROR

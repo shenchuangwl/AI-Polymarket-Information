@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import median
 from typing import Callable, Mapping
 
-from ..http import Http
+from ..http import Cancelled, Http
 from ..log import get_logger
 from ..model import now_iso
 from ..store import write_atomic
@@ -51,8 +51,10 @@ def is_test(path: str) -> bool:
 
 class GitHub:
     def __init__(self, http: Http, token: str | None, base: str = "https://api.github.com",
-                 sleep: Callable[[float], None] = time.sleep):
-        self.http, self.base, self.sleep = http, base.rstrip("/"), sleep
+                 sleep: Callable[[float], None] | None = None):
+        self.http, self.base = http, base.rstrip("/")
+        self.stop = http.stop                            # 中断时置位：正在等限速重置的线程马上醒来并放弃
+        self.sleep = sleep if sleep is not None else http.wait
         self._local = threading.local()                  # 每个线程正在采集的那个仓库里，暂时失败的请求
         self.headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token:
@@ -82,6 +84,8 @@ class GitHub:
 
         限速造成的 403 统一报成 429；429 和 5xx 记进“暂时失败”清单，调用方据此把记录标为待重试。"""
         for attempt in range(2):
+            if self.stop.is_set():                       # 已经收到中断：不再发新的请求
+                raise Cancelled("已中断，不再请求")
             self.calls += 1
             resp = self.http.get(self.base + path, headers=self.headers, params=params)
             if self._rate_limited(resp) and attempt == 0:
@@ -357,7 +361,8 @@ def collect_all(gh: GitHub, candidates: list[Mapping], out_dir: str | Path, cfg:
     todo = list(candidates[: int(gcfg.get("max_repos", 400))])
     workers = max(1, int(gcfg.get("workers", 4)))
     records: list[dict] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         results = pool.map(lambda c: _collect_one(gh, c, out_dir, cfg, refresh, now), todo)
         for i, (rec, fresh) in enumerate(results, 1):
             if fresh:
@@ -383,6 +388,11 @@ def collect_all(gh: GitHub, candidates: list[Mapping], out_dir: str | Path, cfg:
             return rec
         for i, rec in enumerate(pool.map(deepen, targets), 1):
             say(f"[源码 {i}/{len(targets)}] {rec['full_name']}：{len(rec['source_files'])} 个文件")
+    except BaseException:                                  # 中断（Ctrl-C）或出错：叫醒正在等待的线程，取消还没开始的，不等它们
+        gh.stop.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
     return records
 
 

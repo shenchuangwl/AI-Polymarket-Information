@@ -39,6 +39,22 @@ def _csv(rows: list[dict], fields: list[str]) -> str:
 
 # ---------------------------------------------------------------- 评估
 
+def dedupe_records(records: list[dict]) -> tuple[list[dict], dict[str, str]]:
+    """改名前后两个名字都在候选里时，两条记录其实是同一个仓库：只留一条去评估，只占一个重点项目名额。
+    留读得最全的那条，一样全时留用现在的名字请求的那条。返回（要评估的记录，{没留下的 requested: 留下的 requested}）。"""
+    depth = {"deep": 2, "basic": 1}
+    groups: dict[str, list[dict]] = {}
+    for r in records:
+        if r.get("status") in ("ok", "archived"):
+            groups.setdefault((r.get("full_name") or r["requested"]).lower(), []).append(r)
+    dropped: dict[str, str] = {}
+    for key, same in groups.items():
+        if len(same) > 1:
+            keep = max(same, key=lambda r: (depth.get(r.get("level"), 0), r["requested"].lower() == key))
+            dropped.update({r["requested"]: keep["requested"] for r in same if r is not keep})
+    return [r for r in records if r["requested"] not in dropped], dropped
+
+
 def evaluate_all(records: list[dict], reqs: Mapping, cfg: Mapping, routes_rules: Mapping, http: Http | None,
                  *, timeframe: str = "all", manual: Mapping | None = None, now: datetime | None = None,
                  progress=None, focus: list[str] | tuple[str, ...] = ()) -> dict:
@@ -46,9 +62,14 @@ def evaluate_all(records: list[dict], reqs: Mapping, cfg: Mapping, routes_rules:
     now = now or datetime.now(timezone.utc)
     gcfg = cfg.get("github") or {}
     say = progress or (lambda _m: None)
+    every = {r["requested"]: r for r in records}
+    records, duplicates = dedupe_records(records)
     f_all = {r["requested"]: stage_f(r, reqs, cfg, now) for r in records if r["status"] in ("ok", "archived")}
     by_name = {r["requested"]: r for r in records}
-    sel = select_key(records, f_all, cfg, timeframe, focus=focus)
+    wanted = {f.lower() for f in focus}                    # 点名时用的是没留下的那个名字：换成留下的那条
+    also = [keep for gone, keep in duplicates.items()
+            if {gone.lower(), (every[gone].get("renamed_from") or "").lower()} & wanted]
+    sel = select_key(records, f_all, cfg, timeframe, focus=list(focus) + also)
     ranked, filler, min_rel = sel["ranked"], sel["filler"], sel["min_relevance"]
     key = {"strategy": sel["strategy"], "data": sel["data"]}
     endpoint = (cfg.get("osv") or {}).get("endpoint", "https://api.osv.dev/v1")
@@ -74,6 +95,7 @@ def evaluate_all(records: list[dict], reqs: Mapping, cfg: Mapping, routes_rules:
     return {"evaluated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "timeframe": timeframe, "f": f_all, "g": g_all,
             "key": key, "ranked": ranked, "key_filler": filler, "key_min_relevance": min_rel,
             "on_topic_strategy": sel["on_topic"], "focus": list(focus), "focus_added": sel["focus_added"],
+            "duplicates": duplicates,
             "low_distinction": low_distinction([g_all[n] for n in key["strategy"] + key["data"]])}
 
 
@@ -103,8 +125,10 @@ def f01_rows(records: list[dict], result: Mapping, cfg: Mapping) -> list[dict]:
                         "coverage": t["coverage"], "integration_tests": t["integration"],
                         "integration": f["integration"], "complete": "yes" if f["complete"] else "no"})
         else:
-            row.update({"eliminated": "yes", "gates": STATUS_NAMES.get(rec["status"], rec["status"]),
-                        "complete": "no"})
+            same = (result.get("duplicates") or {}).get(rec["requested"])
+            row.update({"eliminated": "yes", "complete": "no",
+                        "gates": f"与 {same} 是同一个仓库（改名前后的两个名字都在候选里），只评估一次" if same
+                        else STATUS_NAMES.get(rec["status"], rec["status"])})
         rows.append(row)
     rows.sort(key=lambda r: (r.get("complete") != "yes", r.get("eliminated") == "yes",
                              -(r.get("total") or 0) if isinstance(r.get("total"), (int, float)) else 0,

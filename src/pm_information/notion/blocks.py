@@ -2,6 +2,7 @@
 
 页面顺序：原帖链接 → 原帖的嵌入块 → 分隔线 → 正文（按原顺序，被引用的帖子留在原位）→ 元数据。
 视频必须以视频的形式出现：有 mp4 地址用视频块；没有时用嵌入原帖的块加说明，不用封面图片代替。
+长度按 UTF-16 编码单元计（Notion 的算法）：基本平面以外的字符一个算两个，切分时不把一对拆开。
 """
 
 from __future__ import annotations
@@ -25,12 +26,33 @@ def _is_http(url: str | None) -> bool:
     return bool(url) and url.startswith(("http://", "https://"))
 
 
+def units(text: str) -> int:
+    """UTF-16 编码单元数。"""
+    return len(text) if text.isascii() else len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def split_units(text: str, limit: int) -> list[str]:
+    """切成每段不超过 limit 个 UTF-16 编码单元的几段；占两个单元的字符整个留在同一段里。空文字返回空列表。"""
+    if not text:
+        return []
+    if text.isascii():
+        return [text[i:i + limit] for i in range(0, len(text), limit)]
+    out: list[str] = []
+    start = used = 0
+    for i, ch in enumerate(text):
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if used + width > limit:
+            out.append(text[start:i])
+            start, used = i, 0
+        used += width
+    out.append(text[start:])
+    return out
+
+
 def rich_text(spans: list[Span], max_text: int = MAX_TEXT) -> list[dict]:
     items: list[dict] = []
     for s in spans:
-        text = s.text
-        while text:
-            chunk, text = text[:max_text], text[max_text:]
+        for chunk in split_units(s.text, max_text):
             item: dict[str, Any] = {"type": "text", "text": {"content": chunk}}
             if _is_http(s.link):
                 item["text"]["link"] = {"url": s.link}
@@ -85,9 +107,11 @@ def _media(b: Block, post_url: str | None, max_text: int, embed_already: bool = 
 def _body(b: Block, doc: Document, max_text: int) -> list[dict]:
     if b.type in _TEXT_MAP:
         return _text_blocks(_TEXT_MAP[b.type], b.spans, max_text)
-    if b.type == "code":
+    if b.type == "code":                                   # 超过 100 段富文本的代码块拆成几个代码块
+        items = _plain(b.text(), max_text)
         return [{"object": "block", "type": "code",
-                 "code": {"rich_text": _plain(b.text(), max_text), "language": "plain text"}}]
+                 "code": {"rich_text": items[i:i + MAX_RICH_ITEMS], "language": "plain text"}}
+                for i in range(0, max(len(items), 1), MAX_RICH_ITEMS)]
     if b.type in ("image", "video", "gif"):
         return _media(b, doc.url, max_text)
     if b.type == "divider":
@@ -142,7 +166,7 @@ def page_title(doc: Document, max_text: int = MAX_TEXT) -> str:
     title = doc.title or doc.plain_text(include_children=False).strip().split("\n")[0] or f"帖子 {doc.doc_id}"
     title = " ".join(title.split())
     prefix = f"@{doc.author_handle}：" if doc.author_handle else ""
-    return (prefix + title)[: min(max_text, 200)]
+    return (split_units(prefix + title, min(max_text, 200)) or [""])[0]
 
 
 def batches(children: list[dict], size: int = MAX_CHILDREN) -> list[list[dict]]:
@@ -176,7 +200,7 @@ def validate_requests(reqs: list[dict], *, max_children: int = MAX_CHILDREN, max
             if len(items) > MAX_RICH_ITEMS:
                 problems.append(f"第 {i + 1} 个请求第 {j + 1} 个块有 {len(items)} 段富文本，超过 {MAX_RICH_ITEMS}")
             for item in items:
-                if len(item["text"]["content"]) > max_text:
+                if units(item["text"]["content"]) > max_text:
                     problems.append(f"第 {i + 1} 个请求第 {j + 1} 个块有一段富文本超过 {max_text} 字符")
             for key in ("embed",):
                 if block.get("type") == key and not _is_http(body.get("url")):

@@ -3,10 +3,14 @@
 evidence build：把本地资料库里的每段文字变成一条带编号的证据（来源链接、作者、时间、原文片段、完整度）。
 evidence check：检查整合文档里的每条结论都有证据编号、编号存在、结论里的数字能在所引片段里找到。
 
+证据编号是 E-<资料编号去掉符号>-<序号>，只取决于资料自己：资料库里多了、少了别的资料，已有的编号都不变。
+升级前的旧式编号（资料编号的后 6 位）在只对应一份资料时仍然认。
+
 整合文档的写法约定：
-- 标题行、空行、代码块、表格的表头和分隔行不检查；
+- 标题行（1–6 个 # 后面跟空格）、空行、代码块、表格的表头和分隔行不检查；
 - 以 “> ” 开头的行是编者说明（方法、推导、提醒），不算结论，不检查；
-- 其余每一行（段落、列表项、表格行）都是结论，必须带至少一个 [E-xxxxxx-nnn] 编号。
+- 其余每一行（段落、列表项、表格行）都是结论，必须带至少一个 [E-…-nnn] 编号；
+- 结论里的数字要能在所引片段里找到。紧贴在字母后面的数字（top10、x5 这类）不检查。
 """
 
 from __future__ import annotations
@@ -18,22 +22,23 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable
 
+from .log import get_logger
 from .model import TEXT_TYPES, Document
 
-CITE = re.compile(r"\[(E-[A-Za-z0-9]+-\d{3})\]")
+log = get_logger()
+CITE = re.compile(r"\[(E-[A-Za-z0-9]+-\d{3,})\]")
+_HEADING = re.compile(r"#{1,6}(?:\s|$)")
 _NUM = re.compile(r"(?<![A-Za-z0-9_])\d+(?:,\d{3})*(?:\.\d+)?")
 _URL = re.compile(r"https?://\S+")
 MIN_SNIPPET = 4
 
 
 def _doc_key(doc: Document, used: dict[str, str]) -> str:
-    base = re.sub(r"[^A-Za-z0-9]", "", doc.doc_id) or "doc"
-    for width in (6, 8, 10, 12, len(base)):
-        key = base[-width:]
-        if used.get(key, doc.doc_id) == doc.doc_id:
-            used[key] = doc.doc_id
-            return key
-    raise ValueError(f"证据编号冲突：{doc.doc_id}")
+    """编号里代表资料的那一段：资料编号去掉符号。不看别的资料，所以不会因为资料库变了而变。"""
+    key = re.sub(r"[^A-Za-z0-9]", "", doc.doc_id) or "doc"
+    if used.setdefault(key, doc.doc_id) != doc.doc_id:
+        raise ValueError(f"证据编号冲突：资料 {used[key]} 和 {doc.doc_id} 去掉符号后相同，请改其中一个的编号")
+    return key
 
 
 def build(docs: Iterable[Document]) -> list[dict]:
@@ -59,9 +64,9 @@ def build(docs: Iterable[Document]) -> list[dict]:
                 if len(text) < MIN_SNIPPET:
                     continue
                 seq += 1
-                if seq > 999:
-                    break
                 items.append({"id": f"E-{key}-{seq:03d}", **common, "block_type": b.type, "snippet": text})
+            if seq > 999:
+                log.warning("资料 %s 有 %d 个文字块：第 999 个以后的证据编号是四位序号", doc.doc_id, seq)
     return items
 
 
@@ -102,8 +107,19 @@ class CheckResult:
         return not self.problems and self.conclusions > 0
 
 
+def _legacy_ids(evidence: dict[str, dict]) -> dict[str, list[str]]:
+    """旧式编号（资料编号的后 6 位 + 序号）→ 现在的编号。升级前写好的整合文档还在用旧式编号。"""
+    out: dict[str, list[str]] = {}
+    for eid in evidence:
+        m = re.fullmatch(r"E-([A-Za-z0-9]+)-(\d{3,})", eid)
+        if m and len(m.group(1)) > 6:
+            out.setdefault(f"E-{m.group(1)[-6:]}-{m.group(2)}", []).append(eid)
+    return out
+
+
 def check(text: str, evidence: dict[str, dict]) -> CheckResult:
     res = CheckResult()
+    legacy = _legacy_ids(evidence)
     lines = text.replace("\r\n", "\n").split("\n")
     in_code, fence_line = False, 0
     for no, raw in enumerate(lines, 1):
@@ -112,7 +128,7 @@ def check(text: str, evidence: dict[str, dict]) -> CheckResult:
             in_code = not in_code
             fence_line = no
             continue
-        if in_code or not line or line.startswith("#") or line.startswith(">"):
+        if in_code or not line or _HEADING.match(line) or line.startswith(">"):
             continue
         if re.fullmatch(r"(?:-{3,}|\*{3,}|_{3,})", line) or re.fullmatch(r"\|?[\s:|-]+\|?", line):
             continue
@@ -124,6 +140,12 @@ def check(text: str, evidence: dict[str, dict]) -> CheckResult:
             res.problems.append(f"第 {no} 行：结论没有证据编号")
             continue
         res.citations += len(ids)
+        ambiguous = [i for i in ids if i not in evidence and len(legacy.get(i, [])) > 1]
+        if ambiguous:
+            res.problems.append(f"第 {no} 行：旧式编号 {', '.join(ambiguous)} 对应多份资料，请改用完整编号"
+                                f"（例如 {legacy[ambiguous[0]][0]}）")
+            continue
+        ids = [i if i in evidence else legacy.get(i, [i])[0] for i in ids]      # 旧式编号只对应一份资料时照常认
         missing = [i for i in ids if i not in evidence]
         if missing:
             res.problems.append(f"第 {no} 行：证据编号不存在 {', '.join(missing)}")

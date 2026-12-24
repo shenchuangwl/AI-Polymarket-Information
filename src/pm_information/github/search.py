@@ -18,6 +18,7 @@ class GitHubError(Exception):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
         self.status = status
+        self.partial: dict | None = None                  # 检索中途失败时，前面已经得到的结果
 
 
 def repo_name(text: str) -> str | None:
@@ -137,7 +138,12 @@ def run_search(http: Http, token: str | None, cfg: Mapping, timeframe: str = "al
             if not first:
                 sleep(SEARCH_GAP)
             first = False
-            found = search_repositories(http, token, q, per_query, base)
+            try:
+                found = search_repositories(http, token, q, per_query, base)
+            except GitHubError as exc:                     # 第 N 个检索词失败（多半是限速）：把前面得到的带给调用方
+                exc.partial = {"timeframe": timeframe, "queries": log, "partial": True, "failed_query": q,
+                               "candidates": merge_candidates(hits, cfg, seed_files)}
+                raise
             log.append({"category": category, "query": q, "results": len(found)})
             hits[category] += [(q, h) for h in found]
     candidates = merge_candidates(hits, cfg, seed_files)

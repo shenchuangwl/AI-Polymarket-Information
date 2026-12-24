@@ -24,23 +24,33 @@ class NetworkError(Exception):
     """连不上或一直超时。"""
 
 
+class Cancelled(Exception):
+    """收到中断：正在进行的等待被取消。只会出现在工作线程里，主线程按“已中断”收尾。"""
+
+
 class Http:
     def __init__(self, *, transport: httpx.BaseTransport | None = None, timeout: float = 20.0,
                  user_agent: str | None = None, max_retries: int = 4, max_wait: float = 60.0,
                  min_interval: dict[str, float] | None = None,
-                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
+                 sleep: Callable[[float], None] | None = None, clock: Callable[[], float] = time.monotonic):
         self._client = httpx.Client(transport=transport, timeout=timeout, follow_redirects=True,
                                     headers={"User-Agent": user_agent or f"pm-information/{__version__}"})
         self.max_retries = max_retries
         self.max_wait = max_wait
         self.min_interval = dict(min_interval or {})
-        self._sleep, self._clock = sleep, clock
+        self.stop = threading.Event()                     # 置位后，所有正在等待的线程立刻醒来并抛出 Cancelled
+        self._sleep, self._clock = (sleep if sleep is not None else self.wait), clock
         self._last: dict[str, float] = {}
         self._lock = threading.Lock()
         self.requests_made = 0
 
     def close(self) -> None:
         self._client.close()
+
+    def wait(self, seconds: float) -> None:
+        """可以被中断的等待：time.sleep 要睡完才醒，等限速重置时可能长达一小时。"""
+        if self.stop.wait(max(seconds, 0.0)):
+            raise Cancelled("已中断，放弃等待")
 
     def _throttle(self, host: str) -> None:
         gap = self.min_interval.get(host, self.min_interval.get("*", 0.0))
