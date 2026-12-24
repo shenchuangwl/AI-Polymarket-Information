@@ -1,0 +1,147 @@
+{
+  "standard": {
+    "x_queries": [
+      "polymarket crypto 5min",
+      "polymarket btc 5min"
+    ],
+    "timeframe": "5m",
+    "market_period_seconds": 300
+  },
+  "started_at": "2026-12-24T07:22:54Z",
+  "steps": [
+    {
+      "step": "doctor",
+      "status": "passed",
+      "exit_code": 0
+    },
+    {
+      "step": "x-search",
+      "status": "passed",
+      "no_token_exit_code": 2,
+      "official_api_search": "未验证（没有令牌）",
+      "links": 23,
+      "link_statuses": {
+        "ok": 23
+      },
+      "matched_posts": 14,
+      "matched_by_query": {
+        "polymarket crypto 5min": 14,
+        "polymarket btc 5min": 10
+      }
+    },
+    {
+      "step": "x-batch",
+      "status": "passed",
+      "exit_code": 0,
+      "saved_ok": 23
+    },
+    {
+      "step": "html-notion",
+      "status": "passed",
+      "completeness_full": true,
+      "requests": 1,
+      "blocks": 25,
+      "first_blocks": [
+        "paragraph",
+        "embed",
+        "divider"
+      ],
+      "problems": []
+    },
+    {
+      "step": "evidence",
+      "status": "passed",
+      "items": 32,
+      "documents": 25,
+      "check_correct_doc_exit": 0,
+      "check_wrong_number_exit": 4
+    },
+    {
+      "step": "routes-wallets",
+      "status": "passed",
+      "documents": 24,
+      "primary_routes": {
+        "A": 1,
+        "X": 22,
+        "B": 1
+      },
+      "wallets": 1
+    },
+    {
+      "step": "malware",
+      "status": "passed",
+      "osv": {
+        "ts-big-number": [
+          "MAL-2026-1134"
+        ],
+        "npm-doc-builder": [
+          "MAL-2026-1132"
+        ]
+      }
+    },
+    {
+      "step": "github",
+      "status": "passed",
+      "exit_codes": {
+        "search": 0,
+        "collect": 0,
+        "evaluate": 0,
+        "report": 0
+      },
+      "mode": "full",
+      "queries": 23,
+      "candidates_found": 274,
+      "evaluated": 274,
+      "by_status": {
+        "ok": 258,
+        "archived": 5,
+        "not_found": 11
+      },
+      "full_records": 138,
+      "f_complete": 138,
+      "f_not_eliminated": 76,
+      "grades": {
+        "A": 21,
+        "B": 12,
+        "C": 22,
+        "D": 21
+      },
+      "key_strategy": [
+        "TorchTrade/torchtrade",
+        "dexorynlabs/polymarket-trading-bots",
+        "MrFadiAi/Polymarket-bot",
+        "alsk1992/CloddsBot",
+        "runesleo/polymarket-toolkit",
+        "sigma-quantiphi/polymarket-pandas",
+        "cyl19970726/poly-sdk",
+        "VGabriel45/polymarket-btc-lag-bot",
+        "chneller/polymarket-bot",
+        "kachence/polymm"
+      ],
+      "key_data": [
+        "pselamy/polymarket-insider-tracker",
+        "valory-xyz/trader",
+        "Polymarket/py-sdk",
+        "laoshalab/polymirror",
+        "Ashutosh0x/rust-finance"
+      ],
+      "malware": {
+        "clean": 12,
+        "review": 3,
+        "fail": 0
+      },
+      "reports": [
+        "F-01_project_scores.csv",
+        "F-02_tech_stack.md",
+        "G-01_match_scores.csv",
+        "G-02_rule_results.csv",
+        "G-03_review.md",
+        "G-04_recommendation.md",
+        "G-05_risks.md"
+      ]
+    }
+  ],
+  "version": "0.0.0",
+  "finished_at": "2026-12-24T07:32:31Z",
+  "result": "passed"
+}

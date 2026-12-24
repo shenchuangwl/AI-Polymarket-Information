@@ -302,7 +302,7 @@ def hard_rules(rec: Mapping, f: Mapping, match: Mapping, malware: Mapping, vulns
                                              "只能作为独立进程或参考实现")))
     risk_row = next((r for r in match["rows"] if r["req_id"] in ("S-06",)), None)
     if risk_row is None:
-        rules.append(_rule("R-06", "有风控扩展点", "conditional", "数据获取类项目不涉及下单风控"))
+        rules.append(_rule("R-06", "有风控扩展点", "pass", "不适用：数据获取类项目不涉及下单风控"))
     else:
         rules.append(_rule("R-06", "有风控扩展点",
                            "pass" if risk_row["s"] >= 0.9 else "conditional" if risk_row["s"] >= 0.5 else "fail",
@@ -434,6 +434,7 @@ def stage_g(rec: Mapping, f: Mapping, reqs: Mapping, cfg: Mapping, routes_rules:
               "integration_person_days": person_days}
     recommend = match["must_coverage"] >= 90 and match["match_score"] >= 78
     no_fail = all(r["result"] != "fail" for r in rules)
+    all_pass = all(r["result"] == "pass" for r in rules)      # 有任何一条规则是 conditional，最多只能“有条件推荐”
     checklist_ok = (review["architecture"] >= 4 and review["strategy_fit"] >= 4 and review["controllability"] >= 4
                     and review["maintainability"] >= 3 and review["compliance"] == "通过" and person_days <= 10)
     if f.get("gates"):
@@ -441,7 +442,7 @@ def stage_g(rec: Mapping, f: Mapping, reqs: Mapping, cfg: Mapping, routes_rules:
         recommend = False
     elif malware["verdict"] == "fail":
         decision = "不推荐（有确凿的恶意迹象）"
-    elif recommend and no_fail and checklist_ok and malware["verdict"] == "clean":
+    elif recommend and all_pass and checklist_ok and malware["verdict"] == "clean":
         decision = "推荐"
     elif recommend and no_fail:
         decision = "有条件推荐"

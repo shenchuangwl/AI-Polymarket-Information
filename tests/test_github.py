@@ -560,3 +560,22 @@ def test_attribute_access_is_not_mistaken_for_a_wallet_file():
     assert risk.malware_scan(rec, [], {"malicious": [], "vulns": []}, CFG, evaluate.repo_link)["verdict"] == "clean"
     rec["source_files"]["steal.py"] = "data = open(home + '/wallet.dat').read()\n"
     assert risk.malware_scan(rec, [], {"malicious": [], "vulns": []}, CFG, evaluate.repo_link)["verdict"] == "review"
+
+
+def test_copyleft_license_can_only_be_conditionally_recommended():
+    osv = {"malicious": [], "vulns": [], "checked": 3}
+    mit = record()
+    f = evaluate.stage_f(mit, REQS, CFG, NOW)
+    assert evaluate.stage_g(mit, f, REQS, CFG, ROUTES, osv, [], "5m", None, NOW)["review"]["decision"] == "推荐"
+    gpl = record(license_spdx="GPL-3.0")
+    f = evaluate.stage_f(gpl, REQS, CFG, NOW)
+    g = evaluate.stage_g(gpl, f, REQS, CFG, ROUTES, osv, [], "5m", None, NOW)
+    assert g["review"]["decision"] == "有条件推荐" and next(r for r in g["rules"] if r["rule"] == "R-01")["result"] == "conditional"
+
+
+def test_risk_control_rule_does_not_apply_to_data_projects():
+    data = record(category="data")
+    f = evaluate.stage_f(data, REQS, CFG, NOW)
+    g = evaluate.stage_g(data, f, REQS, CFG, ROUTES, {"malicious": [], "vulns": [], "checked": 3}, [], "5m", None, NOW)
+    r06 = next(r for r in g["rules"] if r["rule"] == "R-06")
+    assert r06["result"] == "pass" and "不适用" in r06["detail"]
