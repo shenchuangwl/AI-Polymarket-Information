@@ -18,6 +18,7 @@ from .cli_backend import METRIC_KEYS, clean_handle, clean_query
 from .search import _excerpt, keywords_for, match_query, unique_items
 
 OTHER = "其他"
+EXCERPT_CHARS = 140                                        # 清单里的摘录连省略号在内不超过这么多字符
 
 
 @dataclass
@@ -142,7 +143,7 @@ def build_digest(items: list, st: Settings, now: datetime, fallback_ids: Iterabl
         entries.append({"rank": rank, "category": category, "author": doc.author_handle or "",
                         "published_at": doc.published_at or "", "url": doc.url or "", "post_id": doc.doc_id,
                         "metrics": {k: item.metrics.get(k) for k in METRIC_KEYS}, "score": round(score, 1),
-                        "excerpt": _excerpt(doc.plain_text())})          # 只放摘录，不放全文
+                        "excerpt": _excerpt(doc.plain_text(), EXCERPT_CHARS - 1)})   # 只放摘录，不放全文
     return entries, counts, [c[0] for c in picked]
 
 

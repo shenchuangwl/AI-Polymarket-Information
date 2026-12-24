@@ -100,7 +100,7 @@ def test_digest_entries_carry_an_excerpt_not_the_full_text():
     entries, _, _ = xc.build_digest([item(1, long_text, likes=3, views=1200)], settings(), NOW)
     e = entries[0]
     assert set(e) == {"rank", "category", "author", "published_at", "url", "post_id", "metrics", "score", "excerpt"}
-    assert len(e["excerpt"]) <= 141 and "THE-VERY-END" not in json.dumps(entries)
+    assert len(e["excerpt"]) == 140 and e["excerpt"].endswith("…") and "THE-VERY-END" not in json.dumps(entries)
     assert e["url"] == f"https://x.com/sample_user/status/{pid(1)}" and e["author"] == "sample_user"
     assert e["metrics"] == {"likes": 3, "retweets": 0, "replies": 0, "quotes": 0, "views": 1200, "bookmarks": 0}
     assert e["score"] == 10.2 and e["published_at"] == "2026-12-24T11:00:00Z"
