@@ -33,8 +33,9 @@ FAKE_CT0 = "0f1e2d3c4b" * 16
 ])
 def test_cookie_values_are_redacted_even_when_not_registered(template):
     from pm_information.log import redact
-    out = redact(template.format(v=FAKE_CT0))
-    assert FAKE_CT0 not in out and FAKE_CT0[:40] not in out and "***" in out
+    value = "9e8d7c6b5a" * 16                              # 只在这里用的值：别的测试不会把它登记成密钥
+    out = redact(template.format(v=value))
+    assert value not in out and value[:40] not in out and "***" in out
 
 
 def test_twitter_cookie_variables_are_registered_at_startup(monkeypatch):
@@ -452,3 +453,17 @@ def test_bracketed_log_lines_before_the_json_and_abbreviated_counts_are_understo
     item = cb.to_item("opencli", "search", raw[0])
     assert (item.metrics["views"], item.metrics["likes"]) == (1200, 3000000)
     assert cb.to_item("opencli", "search", X.oc_post(PID, views="12.5万")).metrics["views"] == 125000
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Tue Dec 22 10:28:02 +0000 2026", "2026-12-22T10:28:02Z"),
+    ("Tue Dec 22 10:28:02 +0900 2026", "2026-12-22T01:28:02Z"),          # 带时区的换算成 UTC
+    ("Fri Jan 01 00:30:00 -0500 2027", "2027-01-01T05:30:00Z"),
+    ("2026-12-22T10:28:02+00:00", "2026-12-22T10:28:02Z"),
+    ("2026-12-22T18:28:02+08:00", "2026-12-22T10:28:02Z"),
+    ("2026-12-22T10:28:02Z", "2026-12-22T10:28:02Z"),
+    ("2026-12-22 10:28:02", "2026-12-22T10:28:02Z"),                     # 没写时区的按 UTC
+    ("Tue Foo 22 10:28:02 +0000 2026", None), ("yesterday", None), ("", None), (None, None),
+])
+def test_times_are_normalised_to_utc_without_depending_on_the_locale(text, expected):
+    assert cb.to_utc(text) == expected

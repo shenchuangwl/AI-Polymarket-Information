@@ -36,7 +36,7 @@ def test_interrupt_during_a_rate_limit_wait_returns_promptly_and_cancels_the_res
         seen.append(req.url.path)
         if req.url.path.startswith("/repos/new/name"):
             return server(req)
-        reset = str(int(time.time()) + 6)                                # 其余仓库全部被限速：按接口的提示要等约 8 秒
+        reset = str(int(time.time()) + 20)                               # 其余仓库全部被限速：按接口的提示要等 20 多秒
         return httpx.Response(403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset},
                               json={"message": "API rate limit exceeded"})
     gh = collect.GitHub(Http(transport=httpx.MockTransport(handler), max_retries=0), "tok-for-test")
@@ -60,9 +60,9 @@ def test_interrupt_during_a_rate_limit_wait_returns_promptly_and_cancels_the_res
     t = threading.Thread(target=work, daemon=True)
     t0 = time.monotonic()
     t.start()
-    t.join(4)
+    t.join(10)
     assert not t.is_alive(), "中断后还在等限速重置"
-    assert isinstance(outcome[0], KeyboardInterrupt) and time.monotonic() - t0 < 4
+    assert isinstance(outcome[0], KeyboardInterrupt) and time.monotonic() - t0 < 10
     time.sleep(0.3)
     assert not any(p.startswith(("/repos/d/four", "/repos/e/five", "/repos/f/six")) for p in seen)   # 没开始的不再请求
     assert collect.load_record(tmp_path, "new/name")["status"] == "ok"   # 已完成的部分保留

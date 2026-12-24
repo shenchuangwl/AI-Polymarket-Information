@@ -20,7 +20,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -416,18 +416,30 @@ def _list(value: object) -> list:
     return []
 
 
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+_TW_TIME = re.compile(r"[A-Za-z]{3},? ([A-Za-z]{3}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2}) (\d{4})")
+
+
 def to_utc(value: object) -> str | None:
-    """各种时间写法 → UTC 的 YYYY-MM-DDTHH:MM:SSZ；解析不了返回 None。"""
+    """各种时间写法 → UTC 的 YYYY-MM-DDTHH:MM:SSZ；解析不了返回 None。没写时区的按 UTC。"""
     text = str(value or "").strip()
     if not text:
         return None
     dt = None
+    m = _TW_TIME.fullmatch(text)                           # Tue Dec 22 10:28:02 +0000 2026：自己拆，不依赖系统语言设置
     try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if m and m.group(1).lower() in _MONTHS:
+            offset = timedelta(hours=int(m.group(7)), minutes=int(m.group(8))) * (-1 if m.group(6) == "-" else 1)
+            dt = datetime(int(m.group(9)), _MONTHS[m.group(1).lower()], int(m.group(2)), int(m.group(3)),
+                          int(m.group(4)), int(m.group(5)), tzinfo=timezone(offset))
+        elif not m:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
+        dt = None
+    if dt is None and not m:
         try:
-            dt = parsedate_to_datetime(text)              # Tue Dec 22 10:28:02 +0000 2026；不依赖系统语言设置
-        except (TypeError, ValueError):
+            dt = parsedate_to_datetime(text)              # 其他邮件头式的写法
+        except (TypeError, ValueError, IndexError):
             return None
     if dt is None:
         return None
