@@ -141,7 +141,7 @@ $ pm-info x batch examples/newstd_x_links_5min.txt
 
 关键词按周期分组：`--timeframe 5m` 用 `polymarket crypto 5min`、`polymarket btc 5min`、`polymarket bitcoin 5min`；`--timeframe 15m` 用对应的 15min 关键词；`all`（默认）两组都查。也可以用 `--query` 自己指定。
 
-来源用 `--source` 指定，默认 `auto`：给了 `--links` 用链接清单；否则有 `X_BEARER_TOKEN` 用官方 API；否则只有你在自己的配置里开启了本机会话后端才会用它；都没有就报错并给出三种办法。
+来源用 `--source` 指定，默认 `auto`：给了 `--links` 用链接清单；否则有 `X_BEARER_TOKEN` 用官方 API；否则只有你在自己的配置里开启了本机会话后端才会用它；都没有就报错并给出三种办法。配置里的 `x.search_source` 只是默认值：命令行上给了 `--links` 而没写 `--source` 时用链接清单。
 
 - **链接清单（`--links`）**：把你整理的帖子链接存成清单，工具逐条走官方嵌入接口，再按关键词过滤。不抓取网页。
 - **官方 API（有 `X_BEARER_TOKEN`）**：调用官方“最近 7 天搜索”。执行前会打印预计费用，超过 `--max-cost-usd`（默认 1 美元）就拒绝执行。（没有令牌，这条路径未验证。）
@@ -194,7 +194,7 @@ https://x.com/sample_user/status/1900000000000000101
 已保存。保存位置：out/store/docs/1900000000000000101.md
 ```
 
-- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。
+- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。检索到一半遇到限流、超时、按 Ctrl-C 或出现预料之外的错误时，已取回的先写进结果表再退出。
 - 想检索得更宽：发给 X 的检索词可以和本地关键词不同，在配置的 `[x.cli.remote_queries]` 里按周期各写一组（例如 `"5m" = ["polymarket 5min", "polymarket 5 minute"]`）；本地过滤仍按 `x.keywords`。检索词原样交给工具，X 的搜索运算符（`OR`、`since:` 等）是否生效取决于工具，没有验证。检索词不能以 `-` 开头，不能含控制字符（换行、制表符等），最长 500 个字符。
 - `x save --adapter cli`：读一条帖子。只保存编号对得上的那一条。帖子是长文时会再调用一次读长文正文：判断依据是正文只有一个短链接且没有媒体，或展开的链接指向长文（只认 x.com / twitter.com 上的长文地址，别的网站路径里有 `/article/` 不算）；给的就是长文地址（`https://x.com/<用户>/article/<编号>`）时一定会读。`--thread` 在这个适配器下暂不支持。
 
@@ -258,9 +258,16 @@ $ pm-info --config config/local.toml x collect --timeframe 5m
 | `categories` | 短周期策略、钱包与盈利、机器人与工具、手续费与规则、做市与流动性、行情评论 | 每类一个名称和一个正则，按顺序匹配，命中第一个就归入 |
 | `noise_handles` / `noise_pattern` | 空 / 抽奖、优惠码之类 | 这些账号的帖子、命中这个正则的帖子不要 |
 
+两点说明：
+
+- `--account` 和 `[x.collect] accounts` 点名的账号不按关键词过滤，即使它同时写在 `x.cli.fallback_accounts` 里；同一个账号（不分大小写）一次运行只读一次。
+- 走后备（站内搜索不可用）时，后备账号的帖子要在本地命中某个检索词才留下。本地过滤是把检索词按空格拆开、要求每个词都出现，不理解 X 的搜索运算符（`OR`、引号、`-词`、`min_faves:` 等），带运算符的检索词在后备时几乎都不命中：`x collect` 的检索词请写普通的词。`x search --source cli` 可以把带运算符的写进 `[x.cli.remote_queries]`，它的本地过滤仍按 `x.keywords`。
+
 输出在 `out/x/collect/<UTC 日期>/`：`digest.json`（每条：排名、类别、作者、发布时间、链接、互动数、互动分、不超过 140 字符的摘录）、`digest.md`（同样内容的表格）、`collect_summary.json`（各步计数、所用工具、是否用了后备、调用次数、耗时）。入选的帖子存进本地资料库（`--save` 的规则同上，`matched` 指入选清单的）。站内搜索不可用时同样会改读后备账号，并在输出和清单里写明“不是全站搜索”。
 
-退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、超时是 3（已取回的先整理并写下来）；一部分调用失败是 4。
+`digest.json` 和 `collect_summary.json` 里都有三项说明内容是怎么来的：`search_ok`（成功的检索次数，搜到 0 条也算成功）、`search_failed`（出错的检索词个数）和 `mode`。`mode` 是 `search`（至少一次站内搜索成功）、`timeline_fallback`（搜索不可用，改读了后备账号）或 `accounts_only`（检索全部出错，内容只来自点名账号的时间线）；后两种和“有检索词失败”的情况，`digest.md` 的抬头都会写明。
+
+退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、超时是 3（已取回的先整理并写下来）；一部分调用失败是 4（检索全部出错、只有账号时间线读到内容也是 4）。按 Ctrl-C 或出现预料之外的错误时（退出码 1），已取回的同样先整理写盘，`collect_summary.json` 的 `aborted` 写明原因。
 
 定时执行交给系统的 cron，本工具不内置调度器。每天一次、日志追加到文件的例子（同一天重复执行会覆盖当天目录）：
 
@@ -467,13 +474,15 @@ requirements = "my_requirements.toml"
 | `out/x/verify_links.csv`、`batch_results.csv` | `url, canonical_url, post_id, status, http_status, author, published_at, completeness, note, checked_at` |
 | `out/x/search_results.csv` | `query, url, post_id, status, author, published_at, matched, matched_terms, excerpt, completeness, source, checked_at, likes, views`（后两列只有本机会话后端会填；`source` 是 `links+oembed`、`x_api_recent` 或 `cli:<工具>:<子命令>`） |
 | `out/x/search_links.txt` | `x search --source cli` 命中的帖子链接，每行一个 |
-| `out/x/collect/<UTC 日期>/` | `x collect` 的 `digest.json`、`digest.md`、`collect_summary.json` |
+| `out/x/collect/<UTC 日期>/` | `x collect` 的 `digest.json`、`digest.md`、`collect_summary.json`（元数据里的 `mode`、`search_ok`、`search_failed` 见“使用场景 5”） |
 | `out/evidence/evidence.jsonl` | `id, doc_id, source_url, source_type, author, published_at, completeness, block_type, snippet` |
 | `out/routes/routes.md`、`routes.json` | 每份资料的主路线、全部路线、得分和依据 |
 | `out/wallets/wallet_mentions.csv` | `wallet, source_url, source_type, author, published_at, context, first_seen_at` |
 | `out/wallets/wallet_leads.csv` | `wallet, via, handle, profile_url, short_link, source_url, author, published_at`；`via` 是 `text`（正文里写明）、`link`（主页链接里带地址）或 `profile`（按用户名查到） |
 | `out/wallets/wallet_leads.txt`、`profile_links.csv`、`link_cache.json` | 去重后的钱包地址（每行一个）；每个个人主页的查询结果（`profile_url, handle, wallet, status, short_link, source_url`）；短链接和用户名的查询缓存 |
 | `out/github/` | 候选清单、原始采集记录（`raw/`）、评估结果和报告（见上文） |
+
+CSV 里来自帖子或别人主页的文字列（`author`、`excerpt`、`context`、`handle`）如果以 `=`、`+`、`-`、`@` 开头，前面会加一个单引号：表格软件会把这样的单元格当成公式执行。钱包地址、链接、编号和数字列不动。`digest.md` 的表格单元格里，`|`、`[`、`]`、`!`、`<`、`>`、反引号和反斜杠前面加了反斜杠，帖子里的 Markdown 和 HTML 不会被渲染。
 
 内容模型（`Document`）的主要字段：`doc_id`、`source_type`（`x_post` / `x_article` / `markdown`）、`url`、`status`、`adapter`、`completeness`（`full` / `partial`）、`title`、`author_name`、`author_handle`、`published_at`、`fetched_at`、`saved_at`、`cover`、`blocks`、`warnings`、`flags`、`source_sha256`。块的类型：`heading1/2/3`、`paragraph`、`bulleted`、`numbered`、`quote`、`code`、`image`、`video`、`gif`、`embedded_post`、`divider`、`unknown`。
 

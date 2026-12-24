@@ -342,11 +342,14 @@ SEARCH_SOURCES = ("auto", "links", "api", "cli")
 
 
 def _search_source(ctx: Context, token: str | None) -> str:
-    """x search 走哪个来源。auto 的顺序：链接清单 → 官方 API（有令牌）→ 本机会话后端（已在配置里开启）。"""
+    """x search 走哪个来源。auto 的顺序：链接清单 → 官方 API（有令牌）→ 本机会话后端（已在配置里开启）。
+    命令行上明确给了 --links 而没写 --source 时用链接清单：命令行优先于配置里的默认来源。"""
     a, cfg = ctx.args, ctx.cfg
     source = a.source or config_mod.get(cfg, "x.search_source", "auto")
     if source not in SEARCH_SOURCES:
         raise config_mod.ConfigError(f"x.search_source 的取值不认识：{redact(str(source))[:40]!r}（可用：{'、'.join(SEARCH_SOURCES)}）")
+    if a.links and not a.source:
+        return "links"
     if source == "cli" and a.links:
         raise UsageError("--source cli 不能和 --links 一起用：要么用本机会话检索，要么用链接清单")
     if source == "links" and not a.links:
@@ -491,10 +494,14 @@ def _x_search_cli(ctx: Context, queries: list[str], timeframe: str, variants: di
     try:
         xs.gather_cli(backend, remote, limit, fallback_accounts=fallback,
                       fallback_limit=int(xc.get("fallback_limit", 20)), into=got, notify=say)
-    except (NetworkError, cb.BackendSetupError):           # 限流、超时、未登录、没有后备：已取回的先写下来再报错
+    except (Exception, KeyboardInterrupt) as exc:          # 限流、超时、未登录、中断、预料之外的错误：已取回的先写下来再往外抛
         if got.items:
-            rows, _, kept, _, _ = write()
-            say(f"出错前已取回 {len(kept)} 条，已写入结果表：{out}", err=True)
+            when = "中断前" if isinstance(exc, KeyboardInterrupt) else "出错前"
+            try:
+                rows, _, kept, _, _ = write()
+                say(f"{when}已取回 {len(kept)} 条，已写入结果表：{out}", err=True)
+            except Exception as failed:                    # noqa: BLE001 - 写盘失败不能盖住原来的错误
+                say(f"{when}取回的 {len(got.items)} 条没能写进结果表（{type(failed).__name__}）", err=True)
         raise
     rows, matched, kept, too_old, undated = write()
     if since:
@@ -543,7 +550,8 @@ def cmd_x_collect(ctx: Context) -> int:
         entries, counts, selected = xc.build_digest(got.items, st, now, got.fallback_ids,
                                                     config_mod.get(cfg, "x.term_variants", {}))
         meta = {"date": started.strftime("%Y-%m-%d"), "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "timeframe": timeframe, "hours_window": st.hours_window, "mode": got.mode, "tools": got.tools}
+                "timeframe": timeframe, "hours_window": st.hours_window, "mode": got.mode, "tools": got.tools,
+                "search_ok": got.search_ok, "search_failed": got.search_failed}
         write_atomic(day / "digest.json", json.dumps({**meta, "items": entries}, ensure_ascii=False, indent=1))
         write_atomic(day / "digest.md", xc.digest_markdown(entries, meta))
         saved = _store_items(ctx, {"matched": selected, "all": xs.unique_items(got.items, best_score=True),
@@ -564,10 +572,18 @@ def cmd_x_collect(ctx: Context) -> int:
         xs.gather_cli(backend, st.queries, st.search_limit, fallback_accounts=fallback,
                       fallback_limit=int(xcli.get("fallback_limit", 20)), accounts=st.accounts,
                       account_limit=st.account_posts_limit, into=got, notify=say)
-    except (NetworkError, cb.BackendSetupError) as exc:   # 限流、超时、未登录：已取回的先整理并写下来，再报错
+    except (Exception, KeyboardInterrupt) as exc:          # 限流、超时、未登录、中断、预料之外的错误：已取回的先整理并写下来
         if got.items:
-            summary, _ = finish(aborted=str(exc).splitlines()[0][:200])
-            say(f"出错前已取回 {summary['counts']['fetched']} 条，已整理并写入：{day}", err=True)
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            first = (str(exc).splitlines() or [""])[0]
+            known = isinstance(exc, (NetworkError, cb.BackendSetupError))
+            reason = "已中断" if interrupted else redact(first if known else f"{type(exc).__name__}: {first}")[:200]
+            when = "中断前" if interrupted else "出错前"
+            try:
+                summary, _ = finish(aborted=reason)        # 原因先脱敏再截短：它会写进 collect_summary.json
+                say(f"{when}已取回 {summary['counts']['fetched']} 条，已整理并写入：{day}", err=True)
+            except Exception as failed:                    # noqa: BLE001 - 写盘失败不能盖住原来的错误
+                say(f"{when}取回的 {len(got.items)} 条没能整理写盘（{type(failed).__name__}）", err=True)
         raise
     summary, saved = finish()
     c = summary["counts"]
@@ -578,6 +594,8 @@ def cmd_x_collect(ctx: Context) -> int:
                                    "：" + "，".join(f"{k} {v}" for k, v in summary["by_category"].items())))
     say(saved)
     say(f"要点清单：{day / 'digest.md'}（digest.json、collect_summary.json 在同一目录；同一天再执行会覆盖）")
+    if got.mode == "accounts_only" and got.search_failed:
+        say("注意：检索全部失败，清单里只有账号时间线的内容，不是全站搜索", err=True)
     for failure in got.failures:
         say(f"失败：{failure}", err=True)
     if got.failures and got.ok_calls == 0:

@@ -136,11 +136,22 @@ def verify_links(http: Http, urls: Iterable[str], endpoint: str, *,
     return out
 
 
+TEXT_COLUMNS = frozenset({"author", "excerpt", "context", "handle", "title"})     # 来自帖子或别人主页的自由文字
+
+
+def _plain_cell(value: object) -> object:
+    """表格软件会把以 = + - @（以及制表符、回车）开头的单元格当成公式执行：这样的文字前面加一个单引号。"""
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
 def to_csv(rows: list[dict], fields: list[str]) -> str:
+    """写成 CSV。TEXT_COLUMNS 里的列是第三方写的文字，按上面的规则处理；钱包地址、链接、编号、数字这些列不动。"""
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
-    writer.writerows(rows)
+    guarded = [f for f in fields if f in TEXT_COLUMNS]
+    writer.writerows({**row, **{f: _plain_cell(row[f]) for f in guarded if row.get(f) is not None}} for row in rows)
     return buf.getvalue()
 
 
@@ -219,10 +230,16 @@ class CliGather:
     fallback_ids: set[str] = field(default_factory=set)    # 后备取回的帖子编号
     failures: list[str] = field(default_factory=list)      # 失败的检索词或账号（其余的照常进行）
     ok_calls: int = 0
+    search_ok: int = 0                                     # 成功的站内搜索次数（搜到 0 条也算成功）
+    search_failed: int = 0                                 # 出错的检索词个数（限流、超时这类直接中止的不在内）
 
     @property
     def mode(self) -> str:
-        return "timeline_fallback" if self.fallback_accounts else "search"
+        """search：至少有一次站内搜索成功；timeline_fallback：搜索不可用，改读了后备账号；
+        accounts_only：一次搜索都没成功（全部出错），手里的内容只来自点名账号的时间线。"""
+        if self.fallback_accounts:
+            return "timeline_fallback"
+        return "search" if self.search_ok else "accounts_only"
 
 
 def remote_queries_for(cfg: Mapping, timeframe: str) -> list[str]:
@@ -243,12 +260,16 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
     """逐个检索词搜索 → （搜索不可用时）换工具 → 再不行读后备账号的时间线 → 读 accounts 里的账号。
 
     限流、超时、未登录会直接抛出（调用方先把 into 里已经取回的写盘）；单个检索词的其他错误记进 failures，继续下一个。
+    accounts 是使用者点名要读的账号：它们的帖子不按关键词过滤，即使同一个账号也写在 fallback_accounts 里。
+    同一个账号（不分大小写）一次运行只读一次。
     """
     from .cli_backend import BackendError, SearchUnsupported
     say = notify or (lambda _msg: None)
     order = backend.order()
     tools = list(order)
     pending = list(queries)
+    named = {a.lower() for a in accounts}
+    read: set[str] = set()                                 # 这次运行已经读过（或试过）时间线的账号
 
     def keep(tool: str, got: list) -> None:
         into.ok_calls += 1
@@ -268,8 +289,10 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
                 break
             except BackendError as exc:
                 into.failures.append(f"检索词 {q!r}：{exc}")
+                into.search_failed += 1
                 continue
             keep(tool, got)
+            into.search_ok += 1
         else:
             pending = []
     if pending:                                            # 装着的工具都搜不了
@@ -282,17 +305,25 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
             "并在本地按关键词过滤：这不是全站搜索")
         tool = order[0]
         for account in fallback_accounts:
+            if account.lower() in read:
+                continue
+            read.add(account.lower())
+            is_named = account.lower() in named
             try:
-                got = backend.timeline(tool, account, fallback_limit)
+                got = backend.timeline(tool, account, max(fallback_limit, account_limit) if is_named else fallback_limit)
             except BackendError as exc:
                 into.failures.append(f"账号 {account}：{exc}")
                 continue
             keep(tool, got)
             into.fallback_accounts += 1
-            into.fallback_ids |= {i.doc.doc_id for i in got}
+            if not is_named:                               # 点名的账号顶替的不是搜索结果：不进“要命中检索词才留下”的名单
+                into.fallback_ids |= {i.doc.doc_id for i in got}
         if not into.fallback_accounts:
             raise NoSearchPath(f"站内搜索不可用（{names} 返回 404），后备账号也都没读到：{into.failures[-1]}")
     for account in accounts:
+        if account.lower() in read:
+            continue
+        read.add(account.lower())
         try:
             got = backend.timeline(order[0], account, account_limit)
         except BackendError as exc:

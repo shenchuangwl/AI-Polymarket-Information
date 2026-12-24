@@ -59,9 +59,12 @@ def settings(cfg: Mapping, timeframe: str, queries: Iterable[str] | None = None,
             raise config_mod.ConfigError(f"x.collect.categories 第 {i} 项要有 name 和 pattern 两个键")
         cats.append((str(cat["name"]), _compile(cat["pattern"], f"x.collect.categories 第 {i} 项（{cat['name']}）")))
     noise = c.get("noise_pattern")
+    handles: dict[str, str] = {}                           # 账号名不分大小写：同一个账号只留第一次的写法
+    for user in list(accounts or []) or list(c.get("accounts") or []):
+        handles.setdefault(clean_handle(user).lower(), clean_handle(user))
     return Settings(
         queries=[clean_query(q) for q in dict.fromkeys(wanted)],
-        accounts=[clean_handle(u) for u in dict.fromkeys(list(accounts or []) or list(c.get("accounts") or []))],
+        accounts=list(handles.values()),
         hours_window=max(1, int(c.get("hours_window", 48))),
         search_limit=max(1, min(int(c.get("search_limit", 20)), 100)),
         account_posts_limit=max(1, min(int(c.get("account_posts_limit", 10)), 100)),
@@ -91,6 +94,8 @@ def build_digest(items: list, st: Settings, now: datetime, fallback_ids: Iterabl
     """整理成要点清单。返回（清单条目，各步计数，入选的帖子）。
 
     fallback_ids 是“站内搜索不可用时从后备账号时间线读来的帖子”：它们顶替的是搜索结果，所以要命中某个检索词才留下。
+    这里的“命中”是把检索词按空格拆开、每个词都要出现，不理解 X 的搜索运算符（OR、引号、-词、min_faves: 等）。
+    使用者点名要读的账号（--account、[x.collect] accounts）不在 fallback_ids 里，不过滤。
     """
     counts = {"fetched": len(items), "unique": 0, "fallback_not_matched": 0, "outside_window": 0, "no_time": 0,
               "noise": 0, "candidates": 0, "other": 0, "selected": 0}
@@ -147,8 +152,12 @@ def build_digest(items: list, st: Settings, now: datetime, fallback_ids: Iterabl
     return entries, counts, [c[0] for c in picked]
 
 
+_MD_SPECIAL = re.compile(r"([\\|\[\]!<>`])")
+
+
 def _cell(text: object) -> str:
-    return " ".join(str(text).split()).replace("|", "\\|")
+    """表格单元格里的第三方文字：压成一行，并转义会破坏表格或被渲染成链接、图片、HTML、代码的字符。"""
+    return _MD_SPECIAL.sub(r"\\\1", " ".join(str(text).split()))
 
 
 def digest_markdown(entries: list[dict], meta: Mapping) -> str:
@@ -157,8 +166,13 @@ def digest_markdown(entries: list[dict], meta: Mapping) -> str:
     out = [f"# X 要点清单 {meta.get('date', '')}", "",
            f"- 时间窗：最近 {meta.get('hours_window')} 小时；共 {len(entries)} 条",
            f"- 来源：本机 {tools}（使用者自己已登录的 X 会话，只读）"]
+    ok, failed = meta.get("search_ok"), meta.get("search_failed") or 0
     if meta.get("mode") == "timeline_fallback":
         out.append("- 注意：站内搜索不可用，这份清单来自几个公开账号的时间线加本地关键词过滤，不是全站搜索")
+    elif meta.get("mode") == "accounts_only":
+        out.append("- 注意：检索全部失败，以下只来自账号时间线，不是全站搜索")
+    elif failed:
+        out.append(f"- 注意：{(ok or 0) + failed} 个检索词里有 {failed} 个检索失败，这份清单不完整")
     out += ["- 摘录不超过 140 个字符，全文见链接；互动数是采集那一刻的数字", ""]
     if not entries:
         return "\n".join(out + ["时间窗内没有符合条件的帖子（0 条）。"]) + "\n"

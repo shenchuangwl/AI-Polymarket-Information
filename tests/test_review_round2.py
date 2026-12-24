@@ -490,3 +490,220 @@ def test_default_runner_kills_the_child_on_timeout_and_the_backend_reports_a_tim
                       which=tools.which, environ={}, sleep=lambda s: None)
     with pytest.raises(cb.BackendUnavailable, match="没有返回"):
         b.search("opencli", "q", 5)
+
+
+# ---------------------------------------------------------------- 5 中断或意外出错时，已取回的先写盘
+
+import json as _json                                                              # noqa: E402
+from datetime import datetime, timezone                                           # noqa: E402
+
+from pm_information.x import collect as xc                                        # noqa: E402
+from pm_information.x import search as xs                                         # noqa: E402
+
+
+def interrupt_on_wait(nth: int):
+    """假的等待函数：第 nth 次等待（相邻两次调用之间的间隔）时模拟使用者按下 Ctrl-C。"""
+    seen = {"n": 0}
+
+    def sleep(seconds: float) -> None:
+        seen["n"] += 1
+        if seen["n"] >= nth:
+            raise KeyboardInterrupt
+    return sleep
+
+
+def day_dir(tmp_path):
+    return tmp_path / "out" / "x" / "collect" / datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def load(tmp_path, name) -> dict:
+    return _json.loads((day_dir(tmp_path) / name).read_text(encoding="utf-8"))
+
+
+def recent(pid: str, text: str = "Polymarket BTC 5min recap", author: str = "sample_user", **kw) -> dict:
+    return X.oc_post(pid, text, author=author, created=X.hours_ago(2), **kw)
+
+
+def test_interrupt_during_collect_keeps_what_was_fetched(tmp_path, capsys):
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.out([recent(PID)]))
+    code, out = run(["x", "collect", "--query", "a", "--query", "b", "--query", "c"], tmp_path, capsys, tools,
+                    sleep=interrupt_on_wait(2))
+    assert code == 1 and "已中断" in out.err and len(tools.calls) == 2           # 第三次调用之前的等待里被打断
+    assert [e["post_id"] for e in load(tmp_path, "digest.json")["items"]] == [PID]
+    assert "中断" in load(tmp_path, "collect_summary.json")["aborted"]
+    assert (day_dir(tmp_path) / "digest.md").is_file() and (tmp_path / "out" / "store" / "docs" / f"{PID}.json").is_file()
+
+
+def test_interrupt_during_cli_search_keeps_what_was_fetched(tmp_path, capsys):
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.out([X.oc_post(PID, HIT)]))
+    code, out = run(["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--query", "b", "--query", "c"],
+                    tmp_path, capsys, tools, sleep=interrupt_on_wait(2))
+    assert code == 1 and "已中断" in out.err and len(tools.calls) == 2
+    assert {r["post_id"] for r in read_csv(tmp_path / "out" / "x" / "search_results.csv")} == {PID}
+    assert (tmp_path / "out" / "x" / "search_links.txt").read_text(encoding="utf-8").strip().endswith(PID)
+
+
+@pytest.mark.parametrize("command", ["collect", "search"])
+def test_unexpected_error_still_writes_what_was_fetched_before_it(tmp_path, capsys, command):
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.out([recent(PID, HIT)]), RuntimeError("boom"))
+    args = ["x", "collect"] if command == "collect" else ["x", "search", "--source", "cli"]
+    code, out = run([*args, "--query", "polymarket btc 5min", "--query", "b"], tmp_path, capsys, tools)
+    assert code == 1 and "RuntimeError" in out.err and "已取回 1 条" in out.err
+    if command == "collect":
+        assert [e["post_id"] for e in load(tmp_path, "digest.json")["items"]] == [PID]
+        assert "RuntimeError" in load(tmp_path, "collect_summary.json")["aborted"]
+    else:
+        assert {r["post_id"] for r in read_csv(tmp_path / "out" / "x" / "search_results.csv")} == {PID}
+
+
+def test_abort_reason_written_to_the_summary_is_redacted_before_it_is_cut(tmp_path, capsys, monkeypatch):
+    with_cookies(monkeypatch)
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "search", X.out([recent(PID, HIT)]), RuntimeError("x" * 190 + " " + FAKE_CT0))
+    code, out = run(["x", "collect", "--query", "polymarket btc 5min", "--query", "b"], tmp_path, capsys, tools)
+    assert code == 1 and load(tmp_path, "collect_summary.json")["aborted"].startswith("RuntimeError: xxx")
+    assert FAKE_CT0[:8] not in files_under(tmp_path / "out") and FAKE_CT0[:8] not in out.err
+
+
+# ---------------------------------------------------------------- 6 检索全部失败、只读到账号时间线
+
+def test_collect_says_so_when_every_search_failed_and_only_timelines_were_read(tmp_path, capsys):
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.Completed(0, "<html>changed</html>", "")).on(
+        "opencli", "tweets", X.out([recent(PID, author="Watched_One")]))
+    code, out = run(["x", "collect", "--query", "polymarket btc 5min", "--query", "polymarket eth 5min",
+                     "--account", "Watched_One"], tmp_path, capsys, tools)
+    assert code == 4
+    digest, summary = load(tmp_path, "digest.json"), load(tmp_path, "collect_summary.json")
+    assert digest["mode"] == summary["mode"] == "accounts_only"                  # 不能写成 search
+    assert (digest["search_ok"], digest["search_failed"]) == (0, 2)
+    assert (summary["search_ok"], summary["search_failed"], summary["failures"]) == (0, 2, 2)
+    head = (day_dir(tmp_path) / "digest.md").read_text(encoding="utf-8").split("| # |")[0]
+    assert "检索全部失败" in head and "只来自账号时间线" in head and "不是全站搜索" in head
+    assert [e["post_id"] for e in digest["items"]] == [PID]
+
+
+def test_collect_records_search_counts_and_flags_partial_failures(tmp_path, capsys):
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "search", X.out([recent(PID)]), X.Completed(0, "<html>changed</html>", ""), X.out([]))
+    code, out = run(["x", "collect", "--query", "a", "--query", "b", "--query", "c"], tmp_path, capsys, tools)
+    digest, summary = load(tmp_path, "digest.json"), load(tmp_path, "collect_summary.json")
+    assert code == 4 and digest["mode"] == "search"
+    assert (digest["search_ok"], digest["search_failed"]) == (2, 1) == (summary["search_ok"], summary["search_failed"])
+    head = (day_dir(tmp_path) / "digest.md").read_text(encoding="utf-8").split("| # |")[0]
+    assert "检索全部失败" not in head and "3 个检索词里有 1 个检索失败" in head
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.out([recent(PID)]))
+    code, out = run(["x", "collect", "--query", "a"], tmp_path / "ok", capsys, tools)
+    digest = load(tmp_path / "ok", "digest.json")
+    assert code == 0 and (digest["mode"], digest["search_ok"], digest["search_failed"]) == ("search", 1, 0)
+    assert "失败" not in (day_dir(tmp_path / "ok") / "digest.md").read_text(encoding="utf-8")
+
+
+def test_gather_mode_depends_on_successful_searches():
+    assert xs.CliGather().mode == "accounts_only" and xs.CliGather(search_ok=1).mode == "search"
+    assert xs.CliGather(search_ok=0, fallback_accounts=1).mode == "timeline_fallback"
+    meta = {"date": "2026-12-24", "hours_window": 48, "mode": "accounts_only", "tools": ["opencli"], "search_ok": 0,
+            "search_failed": 2}
+    assert "检索全部失败" in xc.digest_markdown([], meta)
+
+
+# ---------------------------------------------------------------- 12 点名的账号不按关键词过滤；同一个账号只读一次
+
+def tw_recent(pid: str, text: str, screen: str = "Polymarket") -> dict:
+    return X.tw_post(pid, text, screen=screen, created_iso=None, createdAt=X.hours_ago(2))
+
+
+def test_named_account_is_not_keyword_filtered_even_when_it_is_also_a_fallback_account(tmp_path, capsys, monkeypatch):
+    with_cookies(monkeypatch)
+    posts = X.tw_ok([tw_recent(PID, "Polymarket BTC 5min recap"), tw_recent(PID2, "Election odds update")])
+    for i, name in enumerate(("Polymarket", "polymarket")):                      # 账号名不分大小写
+        tools = X.FakeTools(installed=("twitter",)).on("twitter", "search", X.tw_err()).on("twitter", "user-posts", posts)
+        code, out = run(["x", "collect", "--query", "polymarket btc 5min", "--account", name], tmp_path / str(i), capsys,
+                        tools)
+        assert code == 0, out.err
+        assert tools.subs() == [("twitter", "search"), ("twitter", "user-posts")]          # 同一个账号只读一次
+        assert tools.calls[1][1:] == ["user-posts", "Polymarket", "-n", "20", "--json"]     # 两个条数里取大的
+        counts = load(tmp_path / str(i), "collect_summary.json")["counts"]
+        assert (counts["fallback_not_matched"], counts["selected"]) == (0, 2)             # 点名的账号：两条都留下
+
+
+def test_other_fallback_accounts_are_still_filtered_and_named_accounts_are_read_once(tmp_path, capsys, monkeypatch):
+    with_cookies(monkeypatch)
+    tools = X.FakeTools(installed=("twitter",)).on("twitter", "search", X.tw_err()).on(
+        "twitter", "user-posts",
+        X.tw_ok([tw_recent(PID, "Election odds update")]),                                  # Polymarket（点名的）
+        X.tw_ok([tw_recent(PID2, "Something unrelated", "Other_One"),
+                 tw_recent(PID3, "Polymarket BTC 5min notes", "Other_One")]),               # Other_One（只是后备）
+        X.tw_ok([tw_recent("1900000000000000104", "Lunch", "Third_One")]))                  # Third_One（只是点名）
+    cfg = '[x.cli]\nfallback_accounts = ["Polymarket", "Other_One"]\n'
+    code, out = run(["x", "collect", "--query", "polymarket btc 5min", "--account", "Third_One", "--account", "Polymarket",
+                     "--account", "third_one"], tmp_path, capsys, tools, cfg=cfg)
+    assert code == 0, out.err
+    assert [c[2] for c in tools.calls[1:]] == ["Polymarket", "Other_One", "Third_One"]
+    assert load(tmp_path, "collect_summary.json")["counts"]["fallback_not_matched"] == 1
+    assert {e["post_id"] for e in load(tmp_path, "digest.json")["items"]} == {PID, PID3, "1900000000000000104"}
+
+
+def test_readme_explains_how_operators_interact_with_the_local_filter():
+    readme = (TC.ROOT / "README.md").read_text(encoding="utf-8")
+    assert "点名的账号不按关键词过滤" in readme and "不理解 X 的搜索运算符" in readme
+
+
+# ---------------------------------------------------------------- 19 命令行的 --links 优先于配置里的默认来源
+
+@pytest.mark.parametrize("source", ["cli", "api"])
+def test_links_on_the_command_line_win_over_the_configured_default_source(tmp_path, capsys, source):
+    links = tmp_path / "links.txt"
+    links.write_text(f"https://x.com/sample_user/status/{PID}\n", encoding="utf-8")
+    tools = X.FakeTools(installed=("opencli",))
+    code, out = run(["x", "search", "--query", "polymarket btc 5min", "--links", str(links)], tmp_path, capsys, tools,
+                    cfg=f'[x]\nsearch_source = "{source}"\n')
+    assert code == 0 and "来源：链接清单" in out.out and tools.calls == [] and tools.looked_up == []
+    code, out = run(["x", "search", "--query", "polymarket btc 5min", "--links", str(links), "--source", source],
+                    tmp_path, capsys, tools)
+    assert code == 2                                                             # 命令行上两个都明确给了：仍然是参数错误
+
+
+# ---------------------------------------------------------------- 22 第三方文字写进 CSV 和 Markdown
+
+@pytest.mark.parametrize("first", ["=", "+", "-", "@"])
+def test_formula_like_text_cells_get_a_leading_quote_in_csv(first):
+    formula = first + 'HYPERLINK("http://evil.example","x")'
+    row = {"query": "q", "url": "https://x.com/a/status/1", "post_id": "1", "status": "ok", "author": first + "cmd",
+           "excerpt": formula, "likes": -5, "matched_terms": "q→q"}
+    parsed = read_text_csv(xs.to_csv([row], xs.SEARCH_FIELDS))[0]
+    assert parsed["excerpt"] == "'" + formula and parsed["author"] == "'" + first + "cmd"
+    assert (parsed["url"], parsed["post_id"], parsed["likes"]) == ("https://x.com/a/status/1", "1", "-5")   # 不是自由文字的列不动
+    plain = read_text_csv(xs.to_csv([{**row, "excerpt": "plain = text", "author": "a_user"}], xs.SEARCH_FIELDS))[0]
+    assert plain["excerpt"] == "plain = text" and plain["author"] == "a_user"
+
+
+def read_text_csv(text: str) -> list[dict]:
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def test_post_text_starting_with_an_equals_sign_is_neutralised_end_to_end(tmp_path, capsys):
+    from pm_information.model import Block, Document, Span
+    from pm_information.store import Store
+    wallet = "0x" + "ab12" * 10
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "search", X.out([X.oc_post(PID, "=1+1 Polymarket BTC 5min " + wallet)]))
+    code, out = run(["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--save", "none"], tmp_path,
+                    capsys, tools)
+    assert code == 0 and read_csv(tmp_path / "out" / "x" / "search_results.csv")[0]["excerpt"].startswith("'=1+1")
+    Store(tmp_path / "out").save(Document(doc_id="77", source_type="x_post", url="https://x.com/u/status/77",
+                                          author_name="@Display Name", blocks=[Block("paragraph", [Span(f"={wallet} won")])]))
+    assert run(["wallets", "export"], tmp_path, capsys)[0] == 0
+    row = read_csv(tmp_path / "out" / "wallets" / "wallet_mentions.csv")[0]
+    assert row["wallet"] == wallet and row["context"].startswith("'=0x") and row["author"] == "'@Display Name"
+
+
+def test_markdown_table_cells_escape_what_would_render_as_links_images_or_html():
+    excerpt = "![img](http://evil.example/p.png) [click](http://evil.example) <script>x</script> `code` a|b back\\slash"
+    entry = {"rank": 1, "category": "其他", "author": "a_user", "published_at": "2026-12-24T11:00:00Z",
+             "url": "https://x.com/a_user/status/1", "post_id": "1", "metrics": {}, "score": 0, "excerpt": excerpt}
+    md = xc.digest_markdown([entry], {"date": "2026-12-24", "hours_window": 48, "mode": "search", "tools": ["opencli"]})
+    row = next(line for line in md.splitlines() if line.startswith("| 1 |"))
+    for escaped in ("\\!\\[img\\](http://evil.example/p.png)", "\\[click\\](http://evil.example)", "\\<script\\>x\\</script\\>",
+                    "\\`code\\`", "a\\|b", "back\\\\slash"):
+        assert escaped in row
+    assert row.count(" | ") == 6 and row.endswith("| https://x.com/a_user/status/1 |")      # 列数没有被撑破，链接列不动
