@@ -7,7 +7,7 @@
     "timeframe": "5m",
     "market_period_seconds": 300
   },
-  "started_at": "2026-12-24T08:08:17Z",
+  "started_at": "2026-12-24T17:48:38Z",
   "steps": [
     {
       "step": "doctor",
@@ -30,10 +30,30 @@
       }
     },
     {
+      "step": "x-cli-search",
+      "status": "passed",
+      "exit_code": 0,
+      "backend": "auto",
+      "tools": [
+        "opencli"
+      ],
+      "mode": "search",
+      "posts": 34,
+      "matched_posts": 24,
+      "matched_by_query": {
+        "polymarket crypto 5min": 24,
+        "polymarket btc 5min": 23
+      },
+      "verify_links_exit_code": 0,
+      "link_statuses": {
+        "ok": 24
+      }
+    },
+    {
       "step": "x-batch",
       "status": "passed",
       "exit_code": 0,
-      "saved_ok": 23
+      "saved_ok": 47
     },
     {
       "step": "html-notion",
@@ -51,19 +71,20 @@
     {
       "step": "evidence",
       "status": "passed",
-      "items": 32,
-      "documents": 25,
+      "items": 339,
+      "documents": 56,
       "check_correct_doc_exit": 0,
       "check_wrong_number_exit": 4
     },
     {
       "step": "routes-wallets",
       "status": "passed",
-      "documents": 24,
+      "documents": 48,
       "primary_routes": {
-        "A": 1,
-        "X": 22,
-        "B": 1
+        "A": 3,
+        "X": 41,
+        "B": 1,
+        "C": 3
       },
       "wallets": 1
     },
@@ -90,21 +111,21 @@
       },
       "mode": "full",
       "queries": 23,
-      "candidates_found": 274,
-      "evaluated": 274,
+      "candidates_found": 273,
+      "evaluated": 273,
       "by_status": {
-        "ok": 258,
+        "ok": 257,
         "archived": 5,
         "not_found": 11
       },
-      "full_records": 138,
-      "f_complete": 138,
-      "f_not_eliminated": 127,
+      "full_records": 137,
+      "f_complete": 136,
+      "f_not_eliminated": 125,
       "grades": {
         "A": 25,
         "B": 15,
         "C": 33,
-        "D": 54
+        "D": 52
       },
       "key_strategy": [
         "agent-next/polymarket-paper-trader",
@@ -141,7 +162,7 @@
       ]
     }
   ],
-  "version": "1.0.0",
-  "finished_at": "2026-12-24T08:18:10Z",
+  "version": "1.1.0",
+  "finished_at": "2026-12-24T18:01:48Z",
   "result": "passed"
 }

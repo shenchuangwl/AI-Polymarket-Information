@@ -511,7 +511,7 @@ GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py       
 .venv/bin/python scripts/verify_newstd.py --skip-github --x-backend auto   # 可选：另外用本机已登录的 X 会话检索一遍
 ```
 
-脚本逐步打印结果，并把计数和状态写到 `out/verify_newstd/verify_newstd_summary.json`。一次完整运行的结果样例见 `examples/newstd_verify_summary.json`。帖子和仓库随时可能被删除或改名，所以数量会变化；判定标准是每一步都成功执行并有明确状态，不是数量与样例相同。
+脚本逐步打印结果，并把计数和状态写到 `out/verify_newstd/verify_newstd_summary.json`。一次完整运行的结果样例见 `examples/newstd_verify_summary.json`（v1.1.0，2026-12-24，带 `--x-backend auto`：九个步骤全部通过）。帖子和仓库随时可能被删除或改名，所以数量会变化；判定标准是每一步都成功执行并有明确状态，不是数量与样例相同。
 
 说明：X 的关键词检索没有令牌时走“链接清单”路径。`examples/newstd_x_links_5min.txt` 里的链接是 2026-12-24 用通用搜索引擎检索这两个关键词得到的，只含公开帖子的链接。
 
