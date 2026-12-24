@@ -290,10 +290,12 @@ def _load_json(stdout: str) -> Any:
         return json.loads(text)
     except ValueError:
         pass
-    m = re.search(r"^[\[{]", text, re.M)                   # 前面多了横幅：从第一个行首的 [ 或 { 起再试一次
-    if not m:
-        raise ValueError("no json")
-    return json.JSONDecoder().raw_decode(text[m.start():])[0]
+    for m in re.finditer(r"^[\[{]", text, re.M):           # 前后多了横幅或日志：从每个行首的 [ 或 { 起各试一次
+        try:
+            return json.JSONDecoder().raw_decode(text[m.start():])[0]
+        except ValueError:
+            continue
+    raise ValueError("no json")
 
 
 def _has(text: str, *codes: str) -> bool:
@@ -385,13 +387,18 @@ class Item:
         return float(sum((self.metrics.get(k) or 0) * w for k, w in SCORE_WEIGHTS.items()))
 
 
+_COUNT = re.compile(r"(\d+(?:\.\d+)?)\s*([KkMmBb万亿]?)")
+_SCALE = {"k": 1e3, "m": 1e6, "b": 1e9, "万": 1e4, "亿": 1e8}
+
+
 def _int(value: object) -> int | None:
+    """互动数：整数、数字字符串、带千分位的、1.2K / 3M / 12.5万 这类缩写。认不出返回 None。"""
     if isinstance(value, bool) or value is None:
         return None
-    try:
-        return int(str(value).replace(",", "").strip())
-    except ValueError:
+    m = _COUNT.fullmatch(str(value).replace(",", "").strip())
+    if not m:
         return None
+    return int(round(float(m.group(1)) * _SCALE.get(m.group(2).lower(), 1)))
 
 
 def _list(value: object) -> list:

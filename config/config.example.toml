@@ -13,6 +13,25 @@ search_max_results = 20
 [x.keywords]
 "5m" = ["polymarket crypto 5min", "polymarket btc 5min"]
 
+# 可选：用本机已登录的 X 会话检索（见 README“用本机已登录的会话检索”）。默认关闭。
+# 想在自己的机器上默认启用：把下面几行去掉注释，存成 config/local.toml（已被 .gitignore 忽略，不会提交），然后
+#   pm-info --config config/local.toml x search --timeframe 5m
+# [x.cli]
+# enabled = true                # 没有令牌、没给 --links 时，x search 自动走这条途径
+# backend = "auto"              # auto | opencli | twitter-cli
+# min_interval_seconds = 6      # 相邻两次调用的间隔，低于 2 按 2 算
+# max_calls_per_run = 30        # 一条命令最多调用多少次
+# fallback_accounts = ["Polymarket"]   # 站内搜索不可用时改读这些公开账号的最近帖子
+#
+# [x.cli.remote_queries]        # 发给 X 的检索词可以比本地关键词宽；不写就用 [x.keywords]
+# "5m" = ["polymarket 5min", "polymarket 5 minute", "polymarket updown 5m"]
+#
+# [x.collect]                   # pm-info x collect 的设置
+# queries = ["polymarket 5min", "polymarket updown"]
+# accounts = ["Polymarket"]     # 另外读这些公开账号的最近帖子
+# hours_window = 48
+# item_count_max = 15
+
 [github]
 per_query = 30                  # 每个检索词取前多少个结果
 deep_top = 30                   # 初评前多少名再读源码

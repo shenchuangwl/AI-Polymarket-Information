@@ -8,11 +8,13 @@
 
 能做的事：
 
-- **保存 X 帖子**：三个适配器输出同一种内容模型，并如实标注完整度。
+- **保存 X 帖子**：四个适配器输出同一种内容模型，并如实标注完整度。
   - `oembed`（默认，免密钥）：作者、日期和可能被截断的文字，完整度 `partial`。
   - `html`：解析你自己从浏览器保存的网页，保留标题、列表、引用帖、图片和视频的原始顺序，完整度 `full`。
   - `api`：调用 X 官方 API（需要令牌，按量计费），完整度 `full`。
-- **检索与核对**：按关键词检索帖子（按周期参数化：5 分钟或 15 分钟涨跌市场），逐条检查链接能否打开。
+  - `cli`（可选，默认不用）：通过本机已安装的第三方命令行工具，用你自己已登录的 X 会话读取，只读。
+- **检索与核对**：按关键词检索帖子（按周期参数化：5 分钟或 15 分钟涨跌市场），逐条检查链接能否打开。来源有三种：自己整理的链接清单、官方 API、可选的本机会话后端。
+- **定时采集与要点清单**（`pm-info x collect`，可选）：按检索词和账号采集最近的帖子，去重、去噪、归类、按互动排序，输出一份只含摘录和链接的清单。做法迁移自 [x-hotspots-daily](https://github.com/shenchuangwl/x-hotspots-daily)。
 - **写入 Notion**：固定的页面顺序，遵守接口限制，限速、续写、重复执行不新建页面；`--dry-run` 只输出将要发送的内容。
 - **证据包**：把资料库里的每段文字变成带编号的证据；检查整合文档的每条结论都有出处、数字对得上。
 - **策略路线归类**（A 配对成本到期套利、B 配对成本加提前退出、C 挂单做市与返佣）和**钱包地址清单**（`wallet_mentions.csv`）。
@@ -21,7 +23,9 @@
 不做的事：
 
 - 不交易：不下单、不签名、不接触私钥。
-- 不抓取 X 网页，不自动登录，不绕过访问限制。完整内容只有三条合规途径：官方嵌入接口、你自己另存的网页、官方 API。
+- 默认不使用任何登录会话：不抓取 X 网页，不自动登录，不绕过访问限制。默认的三条途径是官方嵌入接口、你自己另存的网页、官方 API。
+- 有一条**可选、默认关闭**的途径会用到你自己已登录的 X 会话（见“使用场景 5”）。不选它，本工具不会查找或启动任何第三方工具，也不会读取任何登录信息。
+- 任何途径下都不发帖、不点赞、不关注、不删除，不读私信、书签和首页时间线；不破解验证码，不换账号或代理来躲限流，遇到限流就停。
 - 不克隆、不安装、不运行被评估的第三方项目，只通过 GitHub API 读取文件内容。评估结论是静态分析加 AI 复核，**没有人工确认，不能证明一个项目是安全的**。
 - 不做策略、回测和实盘。
 
@@ -30,6 +34,7 @@
 - Python 3.11 及以上（在 3.12 上开发）；Linux 或 macOS。
 - 运行依赖只有 `httpx` 和 `beautifulsoup4`。
 - 能访问 `publish.x.com`、`api.github.com`、`api.osv.dev`（用到哪项功能才需要哪个）。
+- 可选：要用“本机会话后端”时，本机要装有 OpenCLI 或 twitter-cli（可以再装 Agent Reach）。它们是第三方工具，不随本项目安装。
 
 ## 安装
 
@@ -54,6 +59,7 @@ GitHub API   可用       HTTP 200；已带令牌，本小时剩余 4330 次
 OSV 漏洞库      可用       HTTP 200
 Notion API   未配置      没有 NOTION_TOKEN：--to notion 只能用 --dry-run
 X 官方 API     未配置      只有 --adapter api 和 x search 会用到
+X 本机后端       未启用      可选：用 --source cli、--adapter cli，或在自己的配置里设 [x.cli] enabled = true（会用到你已登录的 X 会话，只读）
 结论：必需的接口全部可用
 
 $ pm-info x save "https://x.com/Polymarket/status/2022343906168623112?s=20"
@@ -79,7 +85,7 @@ pm-info x save "https://x.com/<用户>/status/<编号>?s=20"
 | 状态 | 含义 | 退出码 |
 |---|---|---|
 | `ok` | 取到了内容 | 0 |
-| `unavailable` | 作者限制了嵌入（接口返回 403），不重试 | 0 |
+| `unavailable` | 作者限制了嵌入（嵌入接口返回 403）或帖子受保护，不重试 | 0 |
 | `not_found` | 帖子不存在或已删除 | 0 |
 | `not_a_post` | 地址不是单条帖子（话题、搜索、主页） | 0 |
 | `error` | 接口返回了别的错误 | 4 |
@@ -135,15 +141,19 @@ $ pm-info x batch examples/newstd_x_links_5min.txt
 
 关键词按周期分组：`--timeframe 5m` 用 `polymarket crypto 5min`、`polymarket btc 5min`、`polymarket bitcoin 5min`；`--timeframe 15m` 用对应的 15min 关键词；`all`（默认）两组都查。也可以用 `--query` 自己指定。
 
-- **有 `X_BEARER_TOKEN`**：调用官方“最近 7 天搜索”。执行前会打印预计费用，超过 `--max-cost-usd`（默认 1 美元）就拒绝执行。（没有令牌，这条路径未验证。）
-- **没有令牌**：本工具不抓取网页。把你整理的帖子链接存成清单，工具逐条走官方嵌入接口，再按关键词过滤：
+来源用 `--source` 指定，默认 `auto`：给了 `--links` 用链接清单；否则有 `X_BEARER_TOKEN` 用官方 API；否则只有你在自己的配置里开启了本机会话后端才会用它；都没有就报错并给出三种办法。
+
+- **链接清单（`--links`）**：把你整理的帖子链接存成清单，工具逐条走官方嵌入接口，再按关键词过滤。不抓取网页。
+- **官方 API（有 `X_BEARER_TOKEN`）**：调用官方“最近 7 天搜索”。执行前会打印预计费用，超过 `--max-cost-usd`（默认 1 美元）就拒绝执行。（没有令牌，这条路径未验证。）
+- **本机会话后端（`--source cli`，可选）**：见“使用场景 5”。
 
 ```console
 $ pm-info x search --timeframe 5m
 关键词：polymarket crypto 5min；polymarket btc 5min；polymarket bitcoin 5min
-参数错误：没有 X_BEARER_TOKEN，无法调用官方搜索接口（本工具不抓取网页）。两种办法：
+参数错误：没有 X_BEARER_TOKEN，无法调用官方搜索接口（本工具默认不抓取网页，也不使用登录会话）。三种办法：
   1. 在 .env 里设置 X_BEARER_TOKEN（官方 API 按量计费，每读一条帖子约 0.005 美元）；
-  2. 把你整理的帖子链接存成文本文件（每行一个），再运行：pm-info x search --links 链接清单.txt
+  2. 把你整理的帖子链接存成文本文件（每行一个），再运行：pm-info x search --links 链接清单.txt；
+  3. 加 --source cli：通过本机已安装的 opencli 或 twitter-cli 检索（会使用你本机已登录的 X 会话，只读，见 README“用本机已登录的会话检索”）
 
 $ pm-info x search --timeframe 5m --links examples/newstd_x_links_5min.txt
 关键词：polymarket crypto 5min；polymarket btc 5min；polymarket bitcoin 5min
@@ -156,7 +166,111 @@ $ pm-info x search --timeframe 5m --links examples/newstd_x_links_5min.txt
 
 关键词里的每个词都要在帖子文字里出现才算命中，每个词可接受的写法在配置的 `[x.term_variants]` 里（例如 `5min` 接受 `5m`、`5-minute`、`5 分钟`，但不会把 `15min` 算进去）。嵌入接口给的文字可能被截断，所以“没命中”不等于帖子与关键词无关。
 
-### 5. 写入 Notion
+### 5. 用本机已登录的会话检索与采集（可选，默认关闭）
+
+没有官方 API 令牌、又想按关键词直接检索时，可以让本工具调用**你本机已经装好并登录的第三方命令行工具**来读取：OpenCLI（复用浏览器里已登录的 x.com）或 twitter-cli（用你的 X Cookie）。装了 Agent Reach 时会先问它当前用的是哪一个。这些工具不是本项目的一部分，也不是 X 官方提供的接口。下文把这条途径叫“本机会话后端”。
+
+**怎么开。** 不选它，本工具不会查找或启动这些工具，也不会读取任何登录信息。
+
+- 单次使用：`pm-info x search --source cli`、`pm-info x save <链接> --adapter cli`、`pm-info x collect`。
+- 在自己的机器上默认启用：写一个不提交的私有配置 `config/local.toml`（已被 `.gitignore` 忽略），内容是 `[x.cli]` 一节加一行 `enabled = true`，然后 `pm-info --config config/local.toml x search --timeframe 5m`。`config/config.example.toml` 里有注释掉的示例。
+
+这一节的输出都是示意（帖子和数字是编的，格式是真实的）：
+
+```console
+$ pm-info x search --query "polymarket crypto 5min" --query "polymarket btc 5min" --source cli
+关键词：polymarket crypto 5min；polymarket btc 5min
+来源：本机 opencli（你已登录的 X 会话，只读）。将发起 2 次检索，相邻两次间隔 6 秒
+取回 3 条帖子（去重后），命中关键词 2 条。方式：站内搜索
+  polymarket crypto 5min：2 条
+  polymarket btc 5min：1 条
+本地资料库（--save matched）：新存 2 条，更新 0 条，没有变化 0 条，保留已有的更完整版本 0 条
+结果表：out/x/search_results.csv；命中帖子的链接清单：out/x/search_links.txt
+
+$ pm-info x save https://x.com/sample_user/status/1900000000000000101 --adapter cli
+来源：本机 opencli（你已登录的 X 会话，只读）
+https://x.com/sample_user/status/1900000000000000101
+状态：成功；完整度：full（适配器 cli）；内容：paragraph 2，video 1
+已保存。保存位置：out/store/docs/1900000000000000101.md
+```
+
+- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。
+- 想检索得更宽：发给 X 的检索词可以和本地关键词不同，在配置的 `[x.cli.remote_queries]` 里按周期各写一组（例如 `"5m" = ["polymarket 5min", "polymarket 5 minute"]`）；本地过滤仍按 `x.keywords`。检索词原样交给工具，X 的搜索运算符（`OR`、`since:` 等）是否生效取决于工具，没有验证。
+- `x save --adapter cli`：读一条帖子。只保存编号对得上的那一条；正文只有一个短链接（长文）时会再调用一次读长文正文。`--thread` 在这个适配器下暂不支持。
+
+**本工具只会发出下面这几种只读命令。** 命令只能从这张固定的表里拼出来，启动进程前再逐个位置核对一次；发帖、点赞、关注、删除、私信、书签、首页时间线都不在表里。白名单约束的是本工具发出的命令，不能保证第三方工具自身的行为。
+
+| 用途 | OpenCLI | twitter-cli |
+|---|---|---|
+| 站内搜索 | `opencli twitter search <词> --limit N -f json` | `twitter search <词> -n N --json` |
+| 某个公开账号的最近帖子 | `opencli twitter tweets <账号> --limit N -f json` | `twitter user-posts <账号> -n N --json` |
+| 单条帖子 | `opencli twitter thread <编号> --limit 20 -f json` | `twitter tweet <编号> -n 1 --json` |
+| 长文正文 | `opencli twitter article <编号> -f json` | `twitter article <编号> --json` |
+| 是否已登录（只在 `doctor` 里） | 不查 | `twitter status --json`，只取“是否已登录” |
+
+另有一条 `agent-reach doctor --json`（装了 Agent Reach 且 `backend = "auto"` 时执行一次），只取 `twitter.status` 和 `twitter.active_backend` 两个字段。
+
+**登录信息。**
+
+- OpenCLI 用的是浏览器里的登录态。本工具不读取、不传递任何 Cookie。
+- twitter-cli 需要 `TWITTER_AUTH_TOKEN` 和 `TWITTER_CT0`。先看环境变量（含 `.env`），两个都有就用；否则读 `~/.agent-reach/config.yaml` 里 `twitter_auth_token`、`twitter_ct0` 两行，别的内容不读。设了 `PM_INFO_NO_AGENT_REACH=1` 或 `PM_INFO_NO_DOTENV=1` 时不读这个文件。
+- 这两个值只放进 twitter-cli 子进程的环境变量：不进命令行，不写文件，不写日志。启动第三方工具时，子进程的环境里去掉了本项目的其他令牌（`X_BEARER_TOKEN`、`NOTION_TOKEN`、`NOTION_PARENT_ID`、`GITHUB_TOKEN`）。
+
+**保护账号的四个限制。** 相邻两次调用间隔 6 秒（`x.cli.min_interval_seconds`，低于 2 按 2 算）；一条命令最多调用 30 次（`x.cli.max_calls_per_run`），算下来会超过就拒绝执行；任何失败都不自动重试；全程串行。遇到限流（429）或超时立刻停，已经取回的先写盘，不换另一个工具（是同一个账号）。
+
+**风险。** 这是用登录会话做自动化读取。上面的限制只能降低风险，不能消除：账号可能被限流或限制。是否符合 X 的服务条款由你自己判断，风险自己承担。
+
+**站内搜索不可用时。** 顺序是：首选工具 →（`backend = "auto"` 且装了另一个工具时）换它搜索 → 读 `x.cli.fallback_accounts` 里公开账号的最近帖子，在本地按关键词过滤。走到最后一步时会明确输出“这不是全站搜索”，结果表的 `source` 列是 `cli:<工具>:tweets` 或 `cli:<工具>:user-posts`，覆盖面很窄。没有配置后备账号时退出码是 3。明确指定了工具（`backend = "opencli"` 或 `"twitter-cli"`）时不换工具。2026-12-24 探测时，twitter-cli 的搜索返回 404，OpenCLI 的搜索可用。
+
+**完整度。**
+
+- 检索和时间线取回的帖子一律 `partial`，带标记 `cli_listing`：列表不保证长文正文、线程后续和媒体齐全。
+- `x save --adapter cli` 读单条：编号对得上、正文非空且不像被截断时标 `full`。长文取到正文时标 `full` 并带 `order_unverified`（工具给的是纯文字，图文的先后顺序不知道）；没取到时是 `partial` 加 `article_link_only`，请改用 `--html`。
+- 同一条帖子存过几份时，本地资料库留最完整的；完整度相同时看适配器：`html` = `api` > `cli` > `oembed`。互动数不进内容模型，所以点赞数变了不算“内容变了”。
+
+**本机保存了什么。** 只在 `out/`（已被 `.gitignore` 忽略）里：命中关键词或入选清单的帖子的正文、作者账号名和显示名、发布时间、媒体地址（不下载媒体文件）、引用帖；结果表（140 字符以内的摘录、点赞数、浏览数）；只含链接的清单。哪里都不保存：工具的原始输出和标准错误、作者的个人简介和头像地址、没有命中的帖子（默认）、`agent-reach doctor` 的其余内容、`twitter status` 里你自己的账号信息。`--verbose` 只记命令行（检索词和公开账号名）、退出码和输出的字节数。
+
+**版本。** 解析规则是照 OpenCLI v1.8.6、twitter-cli 0.8.5 的输出格式写的。别的版本改了输出时会报“输出格式不认识”，不会当成“没有结果”。`opencli twitter tweets` 的输出格式没有单独探测过，按与 `search` 相同处理。
+
+#### 定时采集与要点清单：`pm-info x collect`
+
+```console
+$ pm-info --config config/local.toml x collect --timeframe 5m
+检索词：polymarket 5min；polymarket updown；另读 1 个账号的最近帖子
+来源：本机 opencli（你已登录的 X 会话，只读）。将发起 3 次调用，相邻两次间隔 6 秒
+取回 5 条，去重后 5 条；最近 48 小时内的候选 4 条（时间窗以外 1，时间不明 0，噪声 0）
+入选 4 条：做市与流动性 1，短周期策略 1，钱包与盈利 1，手续费与规则 1
+本地资料库（--save matched）：新存 4 条，更新 0 条，没有变化 0 条，保留已有的更完整版本 0 条
+要点清单：out/x/collect/2026-12-24/digest.md（digest.json、collect_summary.json 在同一目录；同一天再执行会覆盖）
+```
+
+流程迁移自 x-hotspots-daily：逐个检索词搜索 → 逐个账号读最近帖子 → 统一格式、按帖子编号去重（留互动分高的）→ 去掉转推、时间窗以外的、噪声 → 按正则归类 → 按互动加权分从高到低排序，兼顾作者多样性（第一轮每个作者只取一条，第二轮按分数补足）→ 取前 `item_count_max` 条。互动加权分 = 点赞 × 3 + 转推 × 5 + 回复 × 2 + 引用 × 4 + 收藏 × 3 + 浏览 × 0.001，缺的按 0。与原项目不同的两处：没有命中任何类别的帖子归“其他”排在后面，不丢弃；清单里只放摘录和链接，不放全文。长图渲染、二维码校验和飞书发送与信息整理无关，没有迁移。
+
+设置在配置的 `[x.collect]` 里，`--query`、`--account` 可以临时覆盖：
+
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `queries` | 空（用所选周期的 `x.keywords`） | 发给 X 的检索词 |
+| `accounts` | 空 | 另外要读最近帖子的公开账号 |
+| `hours_window` | 48 | 只保留最近多少小时内发布的帖子；发布时间不明的不要 |
+| `search_limit` / `account_posts_limit` | 20 / 10 | 每个检索词、每个账号取回多少条 |
+| `item_count_max` | 15 | 清单最多多少条 |
+| `categories` | 短周期策略、钱包与盈利、机器人与工具、手续费与规则、做市与流动性、行情评论 | 每类一个名称和一个正则，按顺序匹配，命中第一个就归入 |
+| `noise_handles` / `noise_pattern` | 空 / 抽奖、优惠码之类 | 这些账号的帖子、命中这个正则的帖子不要 |
+
+输出在 `out/x/collect/<UTC 日期>/`：`digest.json`（每条：排名、类别、作者、发布时间、链接、互动数、互动分、不超过 140 字符的摘录）、`digest.md`（同样内容的表格）、`collect_summary.json`（各步计数、所用工具、是否用了后备、调用次数、耗时）。入选的帖子存进本地资料库（`--save` 的规则同上，`matched` 指入选清单的）。站内搜索不可用时同样会改读后备账号，并在输出和清单里写明“不是全站搜索”。
+
+退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、超时是 3（已取回的先整理并写下来）；一部分调用失败是 4。
+
+定时执行交给系统的 cron，本工具不内置调度器。每天一次、日志追加到文件的例子（同一天重复执行会覆盖当天目录）：
+
+```cron
+10 8 * * * cd /path/to/AI-Polymarket-Information && .venv/bin/pm-info --config config/local.toml x collect --timeframe 5m >> x_collect.log 2>&1
+```
+
+cron 的环境里没有图形界面和你的 shell 配置：先在同一台机器上手工执行一遍这条命令，确认工具找得到、登录有效。
+
+### 6. 写入 Notion
 
 ```bash
 # 只看将要发送的内容（不需要令牌，不联网写入）。标准输出只有 JSON
@@ -173,12 +287,12 @@ pm-info x save <链接> --html <保存的网页> --to notion
 
 - 页面顺序：原帖链接 → 原帖的嵌入块 → 分隔线 → 正文（按原顺序，引用帖留在原位）→ 分隔线 → 元数据（作者、发布时间、获取时间、完整度、告警）。
 - 视频必须以视频的形式出现：有 mp4 地址用视频块；没有时用“嵌入原帖”的块，并附一句“视频，封面见原帖”。不会用封面图片代替视频。
-- 每次请求最多 100 个子块，单段富文本最多 2000 字符，超出自动拆分；保留粗体、斜体和链接。
+- 每次请求最多 100 个子块，单段富文本最多 2000 字符（按 UTF-16 编码单元计，与 Notion 的算法一致，不会把一个字符拆成两半），超出自动拆分；一个块超过 100 段富文本时拆成多个块，代码块也一样；保留粗体、斜体和链接。
 - 平均每秒不超过 3 次请求；遇到 429、529 按 `Retry-After` 等待；写入时遇到 5xx 或断线，先查询页面上已有的块数，确认没写进去才重发。
 - 写入中断后重新执行会从没写的块继续；同一帖子重复执行不会产生第二个页面（本地记录在 `out/store/notion_state.json`）。
 - `NOTION_PARENT_ID` 可以是页面，也可以是数据库（按数据源接口写入）。请选一个没有公开分享的位置。
 
-### 6. 导入 Markdown、证据包与整合文档检查
+### 7. 导入 Markdown、证据包与整合文档检查
 
 ```console
 $ pm-info import md tests/fixtures/sample_note.md
@@ -193,14 +307,16 @@ Markdown 文件开头可以写元数据（两行 `---` 之间，每行 `键: 值
 `evidence.jsonl` 每行一条证据：
 
 ```json
-{"id": "E-000001-003", "doc_id": "1900000000000000001", "source_url": "https://x.com/sample_user/status/1900000000000000001", "source_type": "x_article", "author": "sample_user", "published_at": "2026-03-02T09:30:00.000Z", "completeness": "full", "block_type": "bulleted", "snippet": "两侧平均成本合计低于 0.99"}
+{"id": "E-1900000000000000001-003", "doc_id": "1900000000000000001", "source_url": "https://x.com/sample_user/status/1900000000000000001", "source_type": "x_article", "author": "sample_user", "published_at": "2026-03-02T09:30:00.000Z", "completeness": "full", "block_type": "bulleted", "snippet": "两侧平均成本合计低于 0.99"}
 ```
+
+证据编号是 `E-<资料编号>-<序号>`，只取决于资料自己：资料库里多了或少了别的资料，已有的编号不变。一份资料超过 999 个块时，后面的序号是四位数。1.0.0 生成的旧式编号（资料编号的后 6 位，如 `E-000001-003`）在只对应一份资料时仍然能通过检查；对应多份时会提示改用完整编号。
 
 整合文档由你（或 AI）依据证据包来写，写法约定：
 
-- 标题、空行、代码块、表头不检查；以 `> ` 开头的行是编者说明，不算结论。
+- 标题（1–6 个 `#` 后面跟空格）、空行、代码块、表头不检查；以 `> ` 开头的行是编者说明，不算结论。`#标签 …` 这种 `#` 后面没有空格的行算结论。
 - 其余每一行（段落、列表项、表格行）都是结论，必须带至少一个 `[E-…]` 编号。
-- 结论里的数字必须能在所引的片段里找到。
+- 结论里的数字必须能在所引的片段里找到。紧贴在字母后面的数字（`top10`、`x5` 这类）不检查。
 
 ```console
 $ pm-info evidence check 整合文档.md
@@ -210,7 +326,7 @@ $ pm-info evidence check 整合文档.md
 
 把 0.99 写成 0.95 再检查，会得到 `第 5 行：数字 0.95 在所引片段里找不到`，退出码 4。
 
-### 7. 策略路线归类与钱包清单
+### 8. 策略路线归类与钱包清单
 
 ```console
 $ pm-info routes
@@ -224,9 +340,9 @@ $ pm-info wallets export
 ```
 
 - 路线规则在 `routes.toml`（包内默认，可用配置覆盖）：每条规则是一个正则，命中计权重，得分达到阈值才归入。`X` 不是策略路线，用来放钱包线索、工具发布这类内容。归类表会列出每份资料命中的规则和原文片段。
-- `wallet_mentions.csv` 的列：`wallet, source_url, source_type, author, published_at, context, first_seen_at`。只收 0x 开头的 40 位地址；交易哈希和已知合约地址不会混进来。这个文件可以直接交给 AI-Polymarket-Data 作为候选钱包清单。
+- `wallet_mentions.csv` 的列：`wallet, source_url, source_type, author, published_at, context, first_seen_at`。只收 0x（或 0X）开头的 40 位地址，统一成小写；交易哈希、已知合约地址、区块浏览器 `/token/` 和 `/tx/` 链接里的地址不会混进来。这个文件可以直接交给 AI-Polymarket-Data 作为候选钱包清单。
 
-### 8. GitHub 开源项目检索与评估
+### 9. GitHub 开源项目检索与评估
 
 ```bash
 export GITHUB_TOKEN=...            # 只读令牌；也可以用 GITHUB_TOKEN="$(gh auth token)" 临时传入
@@ -244,20 +360,20 @@ pm-info github report [--baseline 上次的评分表.csv --baseline-label 2026-0
 候选 379 个；完整记录 150 个；阶段 F 完整评分 150 个，未被门槛淘汰 138 个（A 26、B 15、C 32、D 65）
 ```
 
-- **检索**：两组查询（策略类、数据获取类），与配置里的种子清单和 `--seed-file` 合并去重。策略类的检索词随周期变化（`polymarket 5m`、`polymarket crypto 5min`……）。改名的仓库会跟随跳转并记下原名；已归档、已返回 404 的会标出来；已归档的官方客户端会指出替代仓库。
+- **检索**：两组查询（策略类、数据获取类），与配置里的种子清单和 `--seed-file` 合并去重。策略类的检索词随周期变化（`polymarket 5m`、`polymarket crypto 5min`……）。改名的仓库会跟随跳转并记下原名，改名前后两个名字都在候选里时只评估一次；已归档、已返回 404 的会标出来；已归档的官方客户端会指出替代仓库。检索到一半被限速时，已经得到的候选先写进 `candidates.json`（标了 `partial`），退出码 3。
 - **采集**：只用 GitHub API 读元数据、文件树、README、许可证、依赖清单、CI 配置、最近的 CI 结论和少量源码文件，固定到一个提交。**不克隆、不安装、不运行。** 已采集的记录会复用，`--refresh` 强制重采。
 - **阶段 F 初评**（满分 100）：功能匹配 35 + 活跃度 20 + 维护 15 + 许可证 15 + 测试 10 + 集成难度 5；A ≥ 80，B 70–79，C 60–69，D < 60。硬性门槛（已归档、没有许可证或与商用冲突、超过 365 天没更新、仓库里完全没有出现 Polymarket）命中任一条就淘汰并记录原因。
 - **重点项目**：策略类取阶段 F 前 10 个、数据类前 5 个（可配置）。策略类另有一个前提：找得到 Polymarket 接口的证据，并且与所选周期的涨跌市场有关联（关联度 ≥ 0.5），否则会选出通用交易库。`--focus` 点名的仓库不论排名和门槛都会深评。
 - **阶段 G 深评**：
   - 匹配分 = 100 × Σ(权重 × min(s / t, 1)) / Σ权重 × 置信系数。`s` 是证据强度（没有 0；只在描述或标签里 0.5；README 写出 0.75；有对应代码 0.9；代码和测试都有 1.0），必须项 `t = 0.82`，加分项 `t = 0.75`，置信系数 0.9–1.05。必须项覆盖率 ≥ 90% 且匹配分 ≥ 78 才进入推荐。
   - 硬规则 R-01 至 R-07：许可证、必须功能、180 天内有维护、可测试、技术栈、风控扩展点、没有未修复的高危漏洞（查询 OSV）。
-  - 恶意代码迹象：依赖包在 OSV 有 `MAL-` 记录、安装钩子、依赖名与常用包高度相似、读取主目录或密钥文件、向外部地址发送、仓库很新但星标异常集中。确凿命中判 `fail`；疑似标为待复核，由人或 AI 读相关源码后用 `--manual` 给出结论和理由。
+  - 恶意代码迹象：依赖包在 OSV 有 `MAL-` 记录、安装钩子、依赖名与常用包高度相似、读取主目录或密钥文件、向外部地址发送、仓库很新但星标异常集中。确凿命中判 `fail`；疑似标为待复核，由人或 AI 读相关源码后用 `--manual` 给出结论和理由。结论只能写 `clean`、`review`、`fail`，写了别的词会在评估开始前报参数错误。
   - 风险矩阵（可能性 × 影响）、综合分（匹配 30、规则稳定度 20、工程成熟度 15、策略适配 20、集成成本 10、可观测性 5）和复核清单。全部硬规则都通过才会标“推荐”，有一条是 conditional 就最多“有条件推荐”。
 - **输出**（`out/github/`）：`F-01_project_scores.csv`、`F-02_tech_stack.md`、`G-01_match_scores.csv`、`G-02_rule_results.csv`、`G-03_review.md`、`G-04_recommendation.md`、`G-05_risks.md`，以及 `projects/` 下每个重点项目的五段评估（基本信息、适合的路线、功能、开箱可用程度、部署建议）。
 
 需求清单在 `requirements.toml`，可以换成自己的（见“配置与环境变量”）。
 
-### 9. 兼容旧命令
+### 10. 兼容旧命令
 
 ```console
 $ python x_to_notion/save_url.py "https://x.com/Polymarket/status/2022343906168623112?s=20"
@@ -274,11 +390,12 @@ https://x.com/Polymarket/status/2022343906168623112
 
 | 命令 | 作用 |
 |---|---|
-| `pm-info doctor` | 检查 X 嵌入接口、GitHub、OSV、Notion（有令牌时）是否可用 |
-| `pm-info x save 链接 [--html 文件] [--adapter oembed\|html\|api] [--thread] [--to local\|notion] [--dry-run]` | 保存一条帖子。默认 `oembed`；给了 `--html` 就用 `html`；`api` 会产生费用，只在明确写出时使用 |
+| `pm-info doctor` | 检查 X 嵌入接口、GitHub、OSV、Notion（有令牌时）是否可用；另有一行报告可选的本机会话后端（不影响结论和退出码） |
+| `pm-info x save 链接 [--html 文件] [--adapter oembed\|html\|api\|cli] [--thread] [--to local\|notion] [--dry-run]` | 保存一条帖子。默认 `oembed`；给了 `--html` 就用 `html`；`api` 会产生费用，`cli` 会用到你已登录的 X 会话，都只在明确写出时使用 |
 | `pm-info x batch 清单.txt [--out 结果.csv]` | 按清单批量保存 |
 | `pm-info x verify-links 清单.txt [--out 结果.csv]` | 逐条检查链接，输出 CSV |
-| `pm-info x search [--query 词]… [--timeframe 5m\|15m\|all] [--links 清单] [--max-cost-usd N] [--max-results N]` | 关键词检索 |
+| `pm-info x search [--query 词]… [--timeframe 5m\|15m\|all] [--links 清单] [--source auto\|links\|api\|cli] [--save matched\|all\|none] [--since 日期] [--max-cost-usd N] [--max-results N] [--out 结果.csv]` | 关键词检索。`--save`、`--since` 只对 `--source cli` 有效 |
+| `pm-info x collect [--timeframe …] [--query 词]… [--account 账号]… [--save matched\|all\|none]` | 经本机会话后端采集并整理成要点清单（可选功能） |
 | `pm-info import md 文件… [--source-url 网址] [--author …] [--handle …] [--published-at …]` | 导入本地 Markdown |
 | `pm-info github search [--timeframe …] [--seed-file 文件]…` | 检索并合并候选 |
 | `pm-info github collect [--refresh] [--limit N]` | 采集静态内容 |
@@ -288,18 +405,22 @@ https://x.com/Polymarket/status/2022343906168623112
 | `pm-info routes [--out 文件]` | 策略路线归类 |
 | `pm-info wallets export [--out 文件]` | 钱包清单 |
 
-退出码：`0` 成功；`1` 运行错误；`2` 参数错误或缺少前提（例如没有令牌、令牌被拒绝）；`3` 接口不可用（连不上、一直超时，或对方返回 429、5xx）；`4` 检查未通过或部分条目失败。
+退出码：`0` 成功；`1` 运行错误；`2` 参数错误或缺少前提（例如没有令牌、令牌被拒绝、输入文件不存在或不是 UTF-8、配置或规则文件写错、本机工具没装或没登录）；`3` 接口不可用（连不上、一直超时，对方返回 429、5xx，或本机工具被限流）；`4` 检查未通过或部分条目失败。
 
 ## 配置与环境变量
 
-密钥只从环境变量或当前目录下的 `.env` 读取（每行 `KEY=VALUE`，已有的环境变量优先）。`.env` 已被 `.gitignore` 忽略；仓库里只有值为空的 `.env.example`。日志和错误信息里的密钥会被替换成 `***`。
+密钥只从环境变量或当前目录下的 `.env` 读取；已有的环境变量优先。`.env` 每行 `KEY=VALUE`（前面可以写 `export`，值可以带引号，“空格加 `#`”后面是注释）。`.env` 和 `.env.*` 已被 `.gitignore` 忽略；仓库里只有值为空的 `.env.example`，复制成 `.env` 后填写。日志和错误信息里的密钥会被替换成 `***`。**本项目不内置任何密钥，下面每一项都由你自己提供，全部可选。**
 
-| 变量 | 用途 | 不提供时 |
-|---|---|---|
-| `X_BEARER_TOKEN` | X 官方 API：`--adapter api` 和 `x search` | 用默认适配器和链接清单 |
-| `NOTION_TOKEN`、`NOTION_PARENT_ID` | `--to notion` 真实写入 | 只能 `--dry-run` |
-| `GITHUB_TOKEN` | GitHub API（只读） | 每小时只有 60 次请求，跑不完评估 |
-| `PM_INFO_NO_DOTENV` | 设为 `1` 时不读取当前目录的 `.env`（只用环境变量）。想确认“没有令牌”时的行为、又不想动 `.env` 时用 | 照常读取 `.env` |
+| 配置项 | 用途 | 从哪里得到 | 建议放在哪里 | 是否必填 |
+|---|---|---|---|---|
+| `X_BEARER_TOKEN` | X 官方 API：`--adapter api`、`x search` 的官方来源 | X 开发者平台，按量计费 | `.env` 或环境变量 | 否。不填就用默认适配器、链接清单或本机会话后端 |
+| `NOTION_TOKEN` | `--to notion` 真实写入 | 在 Notion 里新建一个内部集成（Integration），复制它的令牌 | `.env` 或环境变量 | 否。不填只能 `--dry-run` |
+| `NOTION_PARENT_ID` | 写到哪个页面或数据库 | 目标页面或数据库链接里的编号；要先在它的“连接”里加上这个集成 | `.env` 或环境变量 | 否。与 `NOTION_TOKEN` 一起用 |
+| `GITHUB_TOKEN` | GitHub API（只读） | GitHub 设置里的个人访问令牌（不需要写权限），或 `gh auth token` | `.env`、环境变量，或临时传入 | 否。但不带令牌每小时只有 60 次请求，跑不完评估 |
+| `TWITTER_AUTH_TOKEN`、`TWITTER_CT0` | 本机会话后端用 twitter-cli 时的 X 登录信息 | 浏览器里已登录的 x.com 的两个 Cookie：`auth_token` 和 `ct0` | 可以不放：装了 Agent Reach 并配置过时，程序会从 `~/.agent-reach/config.yaml` 读。要自己放，就放 `.env` 或环境变量 | 否。只有用 twitter-cli 时才需要；用 OpenCLI 不需要 |
+| OpenCLI 的浏览器登录态 | 本机会话后端用 OpenCLI 时 | 按 OpenCLI 的说明在浏览器里登录 x.com | 在浏览器里，不是文件里的密钥；本工具不读取 | 否。确认办法：启用后 `pm-info doctor` 的“X 本机后端”一行，或自己执行一次 `opencli twitter search polymarket --limit 1 -f json` 看有没有结果 |
+| `PM_INFO_NO_DOTENV` | 设为 `1` 时不读当前目录的 `.env`，也不读 Agent Reach 的配置文件（只用环境变量）。想确认“没有令牌”时的行为、又不想动 `.env` 时用 | 自己设置 | 环境变量 | 否 |
+| `PM_INFO_NO_AGENT_REACH` | 设为 `1` 时不读 `~/.agent-reach/config.yaml` | 自己设置 | 环境变量 | 否 |
 
 其余设置在 TOML 配置里。包内默认值是 `src/pm_information/defaults/config.toml`；自己的配置只写要改的键，示例见 `config/config.example.toml`：
 
@@ -307,7 +428,9 @@ https://x.com/Polymarket/status/2022343906168623112
 pm-info --config my.toml x search --links 链接清单.txt
 ```
 
-常用的键：`x.default_timeframe`、`x.keywords`、`x.term_variants`、`x.max_cost_usd`、`notion.version`、`github.per_query`、`github.key_strategy`、`github.key_data`、`github.key_min_relevance`、`github.seeds`、`wallets.exclude`。要换路线规则或评估需求，在配置里写：
+只属于自己这台机器的设置（例如默认启用本机会话后端、要采集的账号）写进 `config/local.toml` 或 `config/<名字>.local.toml`：这两种文件名已被 `.gitignore` 忽略，不会提交。
+
+常用的键：`x.default_timeframe`、`x.keywords`、`x.term_variants`、`x.max_cost_usd`、`x.search_source`、`x.cli.enabled`、`x.cli.backend`、`x.cli.min_interval_seconds`、`x.cli.max_calls_per_run`、`x.cli.fallback_accounts`、`x.cli.remote_queries`、`x.collect.*`、`notion.version`、`github.per_query`、`github.key_strategy`、`github.key_data`、`github.key_min_relevance`、`github.seeds`、`wallets.exclude`。配置和规则文件在读入时就检查：类型不对（该写数字的地方写了字符串）、正则写错、TOML 写错，都会指出是哪一项，退出码 2。要换路线规则或评估需求，在配置里写：
 
 ```toml
 [files]
@@ -325,7 +448,9 @@ requirements = "my_requirements.toml"
 | `out/store/manifest.json` | 清单：地址、状态、适配器、完整度、内容哈希、保存时间 |
 | `out/store/notion_state.json` | 帖子编号 → Notion 页面编号 → 内容哈希 → 已写块数 |
 | `out/x/verify_links.csv`、`batch_results.csv` | `url, canonical_url, post_id, status, http_status, author, published_at, completeness, note, checked_at` |
-| `out/x/search_results.csv` | `query, url, post_id, status, author, published_at, matched, matched_terms, excerpt, completeness, source, checked_at` |
+| `out/x/search_results.csv` | `query, url, post_id, status, author, published_at, matched, matched_terms, excerpt, completeness, source, checked_at, likes, views`（后两列只有本机会话后端会填；`source` 是 `links+oembed`、`x_api_recent` 或 `cli:<工具>:<子命令>`） |
+| `out/x/search_links.txt` | `x search --source cli` 命中的帖子链接，每行一个 |
+| `out/x/collect/<UTC 日期>/` | `x collect` 的 `digest.json`、`digest.md`、`collect_summary.json` |
 | `out/evidence/evidence.jsonl` | `id, doc_id, source_url, source_type, author, published_at, completeness, block_type, snippet` |
 | `out/routes/routes.md`、`routes.json` | 每份资料的主路线、全部路线、得分和依据 |
 | `out/wallets/wallet_mentions.csv` | `wallet, source_url, source_type, author, published_at, context, first_seen_at` |
@@ -344,20 +469,25 @@ python3 -m venv .venv && .venv/bin/python -m pip install -e ".[test]"
 .venv/bin/python -m pytest                                  # 离线测试，不访问网络
 GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py           # 全部步骤，约 10–20 分钟（取决于 GitHub 接口的速度）
 .venv/bin/python scripts/verify_newstd.py --skip-github     # 不带令牌时：跳过 GitHub 步骤，约 1 分钟
+.venv/bin/python scripts/verify_newstd.py --skip-github --x-backend auto   # 可选：另外用本机已登录的 X 会话检索一遍
 ```
 
 脚本逐步打印结果，并把计数和状态写到 `out/verify_newstd/verify_newstd_summary.json`。一次完整运行的结果样例见 `examples/newstd_verify_summary.json`。帖子和仓库随时可能被删除或改名，所以数量会变化；判定标准是每一步都成功执行并有明确状态，不是数量与样例相同。
 
 说明：X 的关键词检索没有令牌时走“链接清单”路径。`examples/newstd_x_links_5min.txt` 里的链接是 2026-12-24 用通用搜索引擎检索这两个关键词得到的，只含公开帖子的链接。
 
+`--x-backend auto|opencli|twitter-cli` 增加一个可选步骤 `x-cli-search`：经本机会话后端检索同样两个关键词，再用官方嵌入接口逐条核对命中的链接。默认是 `off`，别人照这一节跑验证时不会在不知情的情况下用到自己的登录会话；本机没装工具或没登录时这一步记为跳过。摘要里只有计数、工具名和方式：`"mode": "search"` 是站内搜索，`"mode": "timeline_fallback"` 是账号时间线加本地过滤，后者不能当成“站内搜索通过”。
+
 ## 常见问题
 
 - **为什么保存下来的文字不全？** 默认适配器用的是官方嵌入接口，长帖会被截断，长文只有一个短链接。按“使用场景 2”保存网页后用 `--html`。
 - **视频为什么没有下载地址？** 浏览器保存的网页里只有内部地址（`blob:`）。只有官方 API 会给出 mp4 地址。
-- **`unavailable` 是什么？** 作者限制了嵌入，接口返回 403。这是正常结果，不会重试；可以自己保存网页后用 `--html`。
+- **`unavailable` 是什么？** 作者限制了嵌入（嵌入接口返回 403），或帖子受保护。这是正常结果，不会重试；可以自己保存网页后用 `--html`。
+- **本机会话后端会不会替我发帖或读私信？** 不会。本工具只能发出“使用场景 5”表里那几种只读命令，别的在启动进程前就被拦下。但它调用的是第三方工具，白名单管不到工具自身的行为，账号风险见那一节。
+- **为什么 `x search` 没有自动用本机的 OpenCLI？** 这条途径默认关闭。加 `--source cli`，或在自己的配置里设 `[x.cli] enabled = true`。
 - **官方 API 要花多少钱？** 按量计费，写作时每读一条帖子约 0.005 美元。`x search` 会先估算，超过上限拒绝执行。
 - **评估结果能直接照着用吗？** 不能。它是静态证据加 AI 复核，用来缩小范围。要用哪个项目，先在隔离环境里自己读代码、核对依赖。
-- **5 分钟和 15 分钟怎么切换？** `x search` 和 `github search/evaluate` 都有 `--timeframe 5m|15m|all`。
+- **5 分钟和 15 分钟怎么切换？** `x search`、`x collect` 和 `github search/evaluate` 都有 `--timeframe 5m|15m|all`。
 
 ## 故障排查
 
@@ -367,7 +497,14 @@ GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py       
 | `这个文件是“网页，仅 HTML”保存的空壳` | 换成“网页，单个文件 (.mhtml)”重新保存 |
 | `文件里没有编号为 … 的帖子` | 链接和保存的网页不是同一条帖子 |
 | `正文被折叠（显示更多）` 的告警 | 在浏览器里展开全文后重新保存 |
-| GitHub 步骤很慢或提示额度用完 | 设置 `GITHUB_TOKEN`；额度用完时工具会按接口给的重置时间等待 |
+| GitHub 步骤很慢或提示额度用完 | 设置 `GITHUB_TOKEN`；额度用完时工具会按接口给的重置时间等待。等待中按 Ctrl-C 会马上退出，已采集的记录保留 |
+| `没有找到可用的 X 本机工具`，退出码 2 | 本机没装 OpenCLI 或 twitter-cli。按提示装一个，或改用 `--links` |
+| `… 没有登录或会话已失效`、`twitter-cli 需要 TWITTER_AUTH_TOKEN 和 TWITTER_CT0`，退出码 2 | OpenCLI：在浏览器里重新登录 x.com。twitter-cli：更新这两个值（见“配置与环境变量”） |
+| `站内搜索不可用 … 也没有配置后备账号`，退出码 3 | 这个工具的搜索接口目前不能用。换另一个工具，或配置 `x.cli.fallback_accounts`，或改用 `--links` |
+| `被限流了，已停止`，退出码 3 | 过一段时间再试。不要调小间隔，也不要换账号重试 |
+| `… 的输出格式不认识` | 第三方工具升级后改了输出。换回“使用场景 5”里写的版本；已取回的结果照常保留 |
+| `这条命令最多要调用本机工具 N 次，超过上限` | 减少检索词或账号，或在自己的配置里调大 `x.cli.max_calls_per_run` |
+| `配置文件 … 的 … 应该是数字，实际是字符串` 之类，退出码 2 | 配置或规则文件写错了，提示里有具体是哪一项 |
 | `有 N 个仓库采集失败（临时错误）`，退出码 4 | 这些仓库采集时遇到限速或 GitHub 服务端错误，记录标为 `error`，不参加评估。重新执行 `pm-info github collect`，只会重试这些仓库 |
 | 保存网页后提示 `没有解析出任何正文或媒体`，完整度是 `partial` | X 的页面结构变了，或网页没有保存完整。重新保存再试；仍然不行说明解析规则需要更新 |
 | `Notion 拒绝了令牌（HTTP 401）`，退出码 2 | `NOTION_TOKEN` 不对或已过期 |
@@ -382,6 +519,7 @@ GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py       
 
 - 保存重要的帖子时先用默认适配器记下状态，再对长文和带视频的帖子补一份 `--html`；完整的版本不会被之后的截断版本覆盖。
 - 链接清单里用注释写明来源和日期，方便以后复查。
+- 用本机会话后端时，检索词和账号列得越少越好，不要调小间隔；定时采集一天一次足够。它取回的帖子是 `partial`，重要的再用 `--html` 补一份完整的。
 - 整合文档里把事实、作者的说法和自己的推导分开写：帖子里自报的收益写成“作者称”，推导写成编者说明。
 - 评估第三方项目只读不装。要试运行，用一次性的容器，不挂载主目录和 SSH 密钥，用专用的小额钱包。
 - `out/` 里是你的运行数据，已被 `.gitignore` 忽略，不要提交。
@@ -405,7 +543,7 @@ git tag -a v1.0.1 -m "v1.0.1" && git push origin v1.0.1    # 推送标签后自�
 
 ## 免责声明
 
-本项目只用于收集和整理公开信息，**不构成投资建议**。预测市场交易有亏损风险；帖子里的收益数字是作者自报的，未经核实。对第三方开源项目的评估是静态分析的结果，不能保证其安全或有效。使用 X、Notion、GitHub 的接口时请遵守各自的服务条款。
+本项目只用于收集和整理公开信息，**不构成投资建议**。预测市场交易有亏损风险；帖子里的收益数字是作者自报的，未经核实。对第三方开源项目的评估是静态分析的结果，不能保证其安全或有效。使用 X、Notion、GitHub 的接口时请遵守各自的服务条款。可选的本机会话后端会调用第三方工具并使用你自己的 X 登录会话：它是否符合 X 的服务条款、账号可能受到的限制，由使用者自己判断和承担。
 
 ## 许可证
 

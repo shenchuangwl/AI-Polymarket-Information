@@ -253,3 +253,8 @@ def test_collect_reports_bad_patterns_as_configuration_errors(tmp_path, capsys):
     code, out = run(["x", "collect", "--timeframe", "5m"], tmp_path, tools, capsys, cfg=cfg)
     assert code == 2 and "正则" in out.err and tools.calls == []
 
+
+def test_readme_has_a_cron_example_for_collect():
+    readme = (TC.ROOT / "README.md").read_text(encoding="utf-8")
+    assert re.search(r"^\d+ \d+ \* \* \* .*pm-info.* x collect .*>> .*2>&1", readme, re.M)
+    assert "覆盖当天" in readme

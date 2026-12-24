@@ -443,3 +443,12 @@ def test_opencli_never_reads_or_receives_the_cookies(tmp_path):
     b.search(b.order()[0], "q", 5)                                           # agent_reach_path 是目录：读了就会出错
     for env in tools.envs:
         assert "TWITTER_AUTH_TOKEN" not in env and "TWITTER_CT0" not in env and "GITHUB_TOKEN" not in env
+
+
+def test_bracketed_log_lines_before_the_json_and_abbreviated_counts_are_understood():
+    payload = json.dumps([X.oc_post(PID, views="1.2K", likes="3M")], indent=2)
+    noisy = cb.Completed(0, "[info] checking for updates\n{not json either\n" + payload + "\ntrailing note\n", "")
+    raw = cb.parse_output("opencli", "search", noisy)
+    item = cb.to_item("opencli", "search", raw[0])
+    assert (item.metrics["views"], item.metrics["likes"]) == (1200, 3000000)
+    assert cb.to_item("opencli", "search", X.oc_post(PID, views="12.5万")).metrics["views"] == 125000
