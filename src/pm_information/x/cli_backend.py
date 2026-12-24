@@ -696,21 +696,28 @@ class CliBackend:
         return self._items(tool, sub, self.call(tool, sub, user=user, count=limit))
 
     def fetch_post(self, xurl: XUrl, thread: bool = False) -> Document:
-        """读一条帖子（x save --adapter cli）。只认编号对得上的那一条；正文只有一个短链接时再读一次长文。"""
+        """读一条帖子（x save --adapter cli）。只认编号对得上的那一条；是长文时再读一次长文正文。"""
         tool = self.order()[0]
         pid = clean_post_id(xurl.post_id)
         sub = READ_SUB[tool]
+        wants_article = "/article/" in (xurl.original or "")     # 给的就是长文地址：不靠正文的样子来猜
         self.plan(2)                                       # 最多两次：帖子本身，加可能的长文
+        missing: Document | None = None
         try:
             raws = self.call(tool, sub, post_id=pid)
         except PostMissing as exc:
-            return status_doc(xurl, exc.status, str(exc), adapter="cli")
+            raws, missing = [], status_doc(xurl, exc.status, str(exc), adapter="cli")
         except BackendError as exc:
             return status_doc(xurl, "error", f"工具出错：{exc}", adapter="cli")
-        if not raws:
-            return status_doc(xurl, "not_found", f"{tool} 没有返回这条帖子：可能不存在、已删除或受保护", adapter="cli")
         raw = next((r for r in raws if str(r.get("id") or "").strip() == pid), None)
         if raw is None:
+            alone = self._article_alone(xurl, tool, pid) if wants_article else None
+            if alone is not None:
+                return alone
+            if missing is not None:
+                return missing
+            if not raws:
+                return status_doc(xurl, "not_found", f"{tool} 没有返回这条帖子：可能不存在、已删除或受保护", adapter="cli")
             return status_doc(xurl, "error", f"{tool} 返回的不是这条帖子（编号对不上），没有保存", adapter="cli")
         text = str(raw.get("text") or "")
         doc = _twitter_doc(raw, tool, sub) if tool == "twitter-cli" else _opencli_doc(raw, tool, sub)
@@ -721,7 +728,7 @@ class CliBackend:
         has_media = any(b.type in ("image", "video", "gif") for b in doc.blocks)
         link_only = bool(_TCO_ONLY.fullmatch(text)) and not has_media     # 有媒体时，那个短链接指的是媒体
         points_to_article = any("/article/" in str(u) for u in _list(raw.get("urls")))
-        if raw.get("articleText") or raw.get("articleTitle") or points_to_article or link_only:
+        if raw.get("articleText") or raw.get("articleTitle") or points_to_article or link_only or wants_article:
             title, body = self._article(tool, pid, raw)
             if body:
                 media = [b for b in doc.blocks if b.type in ("image", "video", "gif")]
@@ -744,6 +751,18 @@ class CliBackend:
             doc.flags.append("text_may_be_truncated")
         if not text.strip() and not has_media:
             doc.warnings.append("工具没有返回正文")
+        return doc
+
+    def _article_alone(self, xurl: XUrl, tool: str, pid: str) -> Document | None:
+        """帖子本身没读到、长文读到了：只凭长文建一份文档。发布时间和媒体都没有，所以标 partial。"""
+        title, body = self._article(tool, pid, {})
+        if not body:
+            return None
+        doc = Document(doc_id=pid, source_type="x_article", url=xurl.canonical, adapter="cli", completeness="partial",
+                       title=title, author_handle=xurl.user if xurl.user and xurl.user != "i" else None,
+                       fetched_at=now_iso(), blocks=_paragraphs(body), extra={"backend": tool, "command": "article"})
+        doc.flags.append("order_unverified")
+        doc.warnings.append("工具没有返回帖子本身：发布时间和媒体缺失，只保存了长文的标题和正文")
         return doc
 
     def _article(self, tool: str, pid: str, raw: Mapping) -> tuple[str | None, str | None]:

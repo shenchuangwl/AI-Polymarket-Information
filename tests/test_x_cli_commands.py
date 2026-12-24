@@ -498,3 +498,24 @@ def test_a_post_that_merely_links_to_an_article_stays_a_normal_post(tmp_path, ca
     saved = json.loads((tmp_path / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
     assert saved["source_type"] == "x_post" and "article_link_only" not in saved["flags"]
     assert "Worth reading" in json.dumps(saved)
+
+
+def test_an_article_address_always_reads_the_article(tmp_path, capsys):
+    """给的就是长文地址（/article/）：不靠帖子正文的样子来猜，一定去读长文。"""
+    article_url = f"https://x.com/sample_user/article/{PID}"
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "thread", X.out([X.oc_post(PID, "A preview sentence of the long read, not just a link", url=URL)])) \
+        .on("opencli", "article", X.out([X.oc_article(PID)]))
+    code, out = run(["x", "save", article_url, "--adapter", "cli"], tmp_path, tools, capsys)
+    assert code == 0 and tools.subs() == [("opencli", "thread"), ("opencli", "article")]
+    saved = json.loads((tmp_path / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
+    assert (saved["source_type"], saved["completeness"], saved["url"]) == ("x_article", "full", URL)
+    assert saved["published_at"] == "2026-12-22T10:28:02Z" and "preview sentence" not in json.dumps(saved)
+    tools.on("opencli", "thread", X.out([]))                                          # 帖子本身没读到，长文读到了
+    code, out = run(["x", "save", article_url, "--adapter", "cli"], tmp_path / "alone", tools, capsys)
+    assert code == 0 and "完整度：partial" in out.out and "帖子本身" in out.out
+    alone = json.loads((tmp_path / "alone" / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
+    assert alone["source_type"] == "x_article" and alone["title"] == "An invented long read"
+    tools.on("opencli", "article", X.Completed(1, "", "boom"))                        # 两样都没有：照常报“不存在”
+    code, out = run(["x", "save", article_url, "--adapter", "cli"], tmp_path / "none", tools, capsys)
+    assert code == 0 and "不存在或已删除" in out.out
