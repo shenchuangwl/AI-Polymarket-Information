@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
 
-from ..http import Http
+from ..http import Http, NetworkError
 from ..model import now_iso
 from ..store import write_atomic
 from . import risk as risk_mod
@@ -60,8 +60,13 @@ def evaluate_all(records: list[dict], reqs: Mapping, cfg: Mapping, routes_rules:
         if http is None:
             osv, high = {"malicious": [], "vulns": [], "checked": 0, "error": "未查询 OSV（离线）"}, []
         else:
-            osv = risk_mod.osv_query(http, deps, endpoint, max_pkgs)
-            high = risk_mod.high_vulns(http, osv, endpoint) if not osv.get("error") else []
+            try:
+                osv = risk_mod.osv_query(http, deps, endpoint, max_pkgs)
+            except NetworkError as exc:                    # OSV 连不上：记成查询失败（R-07 有条件），不中断整轮评估
+                osv = {"malicious": [], "compromised": [], "vulns": [], "checked": len(deps),
+                       "error": f"OSV 连不上：{exc}"}
+            high, unassessed = risk_mod.assess_vulns(http, osv, endpoint) if not osv.get("error") else ([], [])
+            osv = {**osv, "unassessed": unassessed}
         g_all[name] = stage_g(rec, f_all[name], reqs, cfg, routes_rules, osv, high, timeframe,
                               (manual or {}).get(rec["full_name"]) or (manual or {}).get(name), now)
         say(f"深评 {rec['full_name']}：匹配分 {g_all[name]['match']['match_score']}，"

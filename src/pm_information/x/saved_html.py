@@ -459,6 +459,7 @@ def _parse_article_root(root: Tag) -> tuple[Document, str | None]:
             media.images.add(doc.cover.url)
         if container is None:
             warnings.append("长文没有正文容器，可能没有加载完整")
+            doc.completeness = "partial"
         else:
             doc.blocks = _article_blocks(container, media, warnings)
     else:
@@ -467,6 +468,10 @@ def _parse_article_root(root: Tag) -> tuple[Document, str | None]:
             flags.append("text_truncated")
             doc.completeness = "partial"
             warnings.append("正文被折叠（显示更多），请展开后再保存网页")
+    if not doc.blocks and doc.cover is None:               # 找到了帖子，却一个字、一张图都没取到：多半是页面结构变了
+        doc.completeness = "partial"
+        warnings.append("没有解析出任何正文或媒体：页面结构可能变了，或网页没有保存完整。请重新保存后再试；"
+                        "仍然不行说明解析规则需要更新")
     return doc, pid
 
 

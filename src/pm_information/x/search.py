@@ -11,9 +11,9 @@ import io
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
-from ..http import Http
+from ..http import Http, NetworkError
 from ..model import Document, now_iso
 from .oembed import fetch_oembed
 from .urls import parse_x_url
@@ -48,8 +48,8 @@ def read_links(path: str | Path) -> list[str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        m = re.search(r"https?://\S+", line)
-        url = (m.group(0) if m else line.split()[0]).rstrip(",;，；")
+        m = re.search(r"https?://[^\s<>\"'“”‘’（）()\[\]【】《》]+", line)   # Markdown 链接、尖括号、引号里的地址都能取出来
+        url = (m.group(0) if m else line.split()[0]).rstrip(",;.!?:，；。！？：、")
         if url not in seen:
             seen.add(url)
             out.append(url)
@@ -95,22 +95,30 @@ class LinkCheck:
     note: str = ""
     checked_at: str = ""
     doc: Document | None = field(default=None, repr=False, compare=False)
+    unreachable: bool = field(default=False, repr=False, compare=False)     # 连不上接口（不写进结果表）
 
 
 def check_link(http: Http, url: str, endpoint: str) -> LinkCheck:
     xurl = parse_x_url(url)
     if xurl.kind == "invalid":
         return LinkCheck(url, status="not_a_post", note=xurl.reason, checked_at=now_iso())
-    doc = fetch_oembed(http, xurl, endpoint)
+    try:
+        doc = fetch_oembed(http, xurl, endpoint)
+    except NetworkError as exc:                            # 一条连不上不能让整批作废：记成 error，继续下一条
+        return LinkCheck(url, canonical_url=xurl.canonical or "", post_id=xurl.post_id or "", status="error",
+                         note=f"连不上嵌入接口：{exc}", checked_at=now_iso(), unreachable=True)
     return LinkCheck(url, canonical_url=doc.url or "", post_id=xurl.post_id or "", status=doc.status,
                      http_status=str(doc.extra.get("http_status", "")), author=doc.author_handle or "",
                      published_at=doc.published_at or "", completeness=doc.completeness if doc.status == "ok" else "",
                      note="；".join(doc.warnings + doc.flags), checked_at=now_iso(), doc=doc)
 
 
-def verify_links(http: Http, urls: Iterable[str], endpoint: str) -> list[LinkCheck]:
+def verify_links(http: Http, urls: Iterable[str], endpoint: str, *,
+                 on_result: Callable[[LinkCheck], None] | None = None,
+                 out: list[LinkCheck] | None = None) -> list[LinkCheck]:
+    """逐条检查。on_result 每查完一条调用一次；out 是调用方给的列表，中途出错或中断时里面留着已查完的。"""
     seen: dict[str, LinkCheck] = {}
-    out: list[LinkCheck] = []
+    out = [] if out is None else out
     for url in urls:
         key = parse_x_url(url).canonical or url
         if key in seen:                                   # 同一条帖子的不同写法只检查一次
@@ -121,6 +129,8 @@ def verify_links(http: Http, urls: Iterable[str], endpoint: str) -> list[LinkChe
         res = check_link(http, url, endpoint)
         seen[key] = res
         out.append(res)
+        if on_result is not None:
+            on_result(res)
     return out
 
 
@@ -172,11 +182,16 @@ def _excerpt(text: str, limit: int = 140) -> str:
 
 
 def search_api(http: Http, token: str, queries: list[str], *, max_results: int, base: str,
-               variants: Mapping[str, str] | None = None) -> list[dict]:
-    from .official_api import search_recent
-    rows: list[dict] = []
+               variants: Mapping[str, str] | None = None, rows: list[dict] | None = None) -> list[dict]:
+    """官方 API 检索（计费）。rows 是调用方给的列表：某个关键词失败时，前面已经取回的结果还在里面。"""
+    from .official_api import XApiError, search_recent
+    rows = [] if rows is None else rows
     for q in queries:
-        for post in search_recent(http, token, q, max_results, base):
+        try:
+            posts = search_recent(http, token, q, max_results, base)
+        except XApiError as exc:
+            raise XApiError(f"关键词 {q!r} 检索失败：{exc}", exc.status) from exc
+        for post in posts:
             ok, hits = match_query(q, post["text"], variants)
             rows.append({"query": q, "url": post["url"], "post_id": post["post_id"], "status": "ok",
                          "author": post["author"] or "", "published_at": post["created_at"] or "",

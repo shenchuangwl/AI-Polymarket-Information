@@ -149,7 +149,9 @@ class FakeNotion:
                                              "next_cursor": str(start + 100) if more else None})
         if method == "POST" and path == "/v1/search":
             q = json.loads(req.content)["query"]
-            hits = [{"id": pid, "parent": self.parents[pid]} for pid, t in self.titles.items() if t == q]
+            hits = [{"id": pid, "parent": self.parents[pid],
+                     "properties": {"title": {"type": "title", "title": [{"plain_text": t}]}}}
+                    for pid, t in self.titles.items() if t == q]
             return httpx.Response(200, json={"results": hits})
         return httpx.Response(404, json={"message": "not found"})
 

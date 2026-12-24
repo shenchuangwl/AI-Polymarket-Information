@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,9 @@ class Context:
     def __init__(self, args: argparse.Namespace, transport=None, sleep=None):
         self.args = args
         self.sleep = sleep
-        config_mod.load_env_file(".env")
+        if os.environ.get("PM_INFO_NO_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
+            config_mod.load_env_file(".env")              # PM_INFO_NO_DOTENV=1：不读 .env（验证“没有令牌”时用）
+        config_mod.register_known_secrets()               # 用不用得到都先登记，任何输出里出现都会被替换
         self.cfg = config_mod.load_config(args.config)
         self.out = config_mod.out_dir(self.cfg, args.out_dir)
         self.transport = transport
@@ -235,24 +238,38 @@ def cmd_x_save(ctx: Context) -> int:
     return EXIT_OK
 
 
+def _raise_for_link_errors(checks: list) -> None:
+    """链接检查的收尾：全部连不上是接口不可用（3）；只有一部分出错是部分失败（4）。"""
+    errors = [c for c in checks if c.status == "error"]
+    if errors and all(c.unreachable for c in checks):
+        raise NetworkError(f"{len(checks)} 条链接全部连不上嵌入接口：{errors[0].note}")
+    if errors:
+        raise CheckFailed(f"有 {len(errors)} 条出错")
+
+
 def cmd_x_batch(ctx: Context) -> int:
     from .x.search import checks_csv, read_links, verify_links
     links = read_links(ctx.args.file)
     if not links:
         raise UsageError(f"链接清单是空的：{ctx.args.file}")
-    checks = verify_links(ctx.x_http(), links, config_mod.get(ctx.cfg, "x.oembed_endpoint"))
     store = ctx.store()
-    counts: dict[str, int] = {}
-    for c in checks:
-        counts[c.status] = counts.get(c.status, 0) + 1
+    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "batch_results.csv"
+    checks: list = []
+
+    def keep(c) -> None:                                   # 取到一条就存一条：中途出错或中断，前面的都留着
         saved = store.save(c.doc) if c.doc is not None else None
         where = f" → {saved.md_path}" if saved is not None and saved.md_path else ""
         say(f"{c.status:<12} {c.canonical_url or c.url}{where}")
-    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "batch_results.csv"
-    write_atomic(out, checks_csv(checks))
+    try:
+        verify_links(ctx.x_http(), links, config_mod.get(ctx.cfg, "x.oembed_endpoint"), on_result=keep, out=checks)
+    finally:
+        if checks:
+            write_atomic(out, checks_csv(checks))
+    counts: dict[str, int] = {}
+    for c in checks:
+        counts[c.status] = counts.get(c.status, 0) + 1
     say(f"共 {len(checks)} 条：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())) + f"。结果表：{out}")
-    if counts.get("error"):
-        raise CheckFailed(f"有 {counts['error']} 条出错")
+    _raise_for_link_errors(checks)
     return EXIT_OK
 
 
@@ -261,15 +278,18 @@ def cmd_x_verify(ctx: Context) -> int:
     links = read_links(ctx.args.file)
     if not links:
         raise UsageError(f"链接清单是空的：{ctx.args.file}")
-    checks = verify_links(ctx.x_http(), links, config_mod.get(ctx.cfg, "x.oembed_endpoint"))
     out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "verify_links.csv"
-    write_atomic(out, checks_csv(checks))
+    checks: list = []
+    try:
+        verify_links(ctx.x_http(), links, config_mod.get(ctx.cfg, "x.oembed_endpoint"), out=checks)
+    finally:
+        if checks:
+            write_atomic(out, checks_csv(checks))
     counts: dict[str, int] = {}
     for c in checks:
         counts[c.status] = counts.get(c.status, 0) + 1
     say(f"检查了 {len(checks)} 条链接：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())) + f"。结果表：{out}")
-    if counts.get("error"):
-        raise CheckFailed(f"有 {counts['error']} 条出错")
+    _raise_for_link_errors(checks)
     return EXIT_OK
 
 
@@ -301,8 +321,7 @@ def cmd_x_search(ctx: Context) -> int:
         for q in queries:
             say(f"  {q}：{sum(1 for r in rows if r['query'] == q)} 条")
         say(f"结果表：{out}；链接检查表：{checked}")
-        if any(c.status == "error" for c in checks):
-            raise CheckFailed("有链接检查出错")
+        _raise_for_link_errors(checks)
         return EXIT_OK
     if not token:
         raise UsageError(
@@ -319,10 +338,14 @@ def cmd_x_search(ctx: Context) -> int:
         raise UsageError(str(exc)) from exc
     say(f"预计费用最多 {cost:.3f} 美元（上限 {limit:.3f} 美元）；官方“最近搜索”只覆盖最近 7 天")
     from .x.official_api import XApiError
+    rows: list[dict] = []
     try:
-        rows = xs.search_api(ctx.x_http(), token, queries, max_results=max_results,
-                             base=config_mod.get(cfg, "x.api_base"), variants=variants)
+        xs.search_api(ctx.x_http(), token, queries, max_results=max_results,
+                      base=config_mod.get(cfg, "x.api_base"), variants=variants, rows=rows)
     except XApiError as exc:
+        if rows:                                           # 前面的关键词已经计费取回：先写下来再报错
+            write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
+            say(f"出错前已取回 {len(rows)} 条，已写入结果表：{out}", err=True)
         if exc.status in (401, 403):
             raise UsageError(str(exc)) from exc
         raise
@@ -435,6 +458,8 @@ def cmd_github_search(ctx: Context) -> int:
             raise UsageError(f"找不到候选池文件：{f}")
     try:
         result = run_search(ctx.http(max_wait=120.0), token, ctx.cfg, a.timeframe, a.seed_file)
+    except json.JSONDecodeError as exc:                    # 要排在 ValueError 前面：它是 ValueError 的子类
+        raise NetworkError("GitHub 搜索返回的不是 JSON（可能是网关的错误页），稍后再试") from exc
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
     except GitHubError as exc:
@@ -472,6 +497,14 @@ def cmd_github_collect(ctx: Context) -> int:
     say(f"采集 {len(records)} 个仓库：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items()))
         + f"；有完整记录的 {full} 个；读了源码的 {sum(1 for r in records if r.get('level') == 'deep')} 个；"
           f"本次 API 请求 {gh.calls} 次。原始记录：{_github_dir(ctx) / 'raw'}")
+    failed = [r for r in records if r["status"] == "error"]
+    if failed and len(failed) == len(records):
+        codes = sorted({r.get("http_status") for r in failed if r.get("http_status")})
+        if codes == [401]:
+            raise UsageError("GitHub 拒绝了令牌（HTTP 401）：请检查 GITHUB_TOKEN 是否正确、是否已过期")
+        raise NetworkError(f"{len(failed)} 个仓库全部采集失败（HTTP {'、'.join(str(c) for c in codes) or '无响应'}）")
+    if failed:
+        raise CheckFailed(f"有 {len(failed)} 个仓库采集失败（临时错误）；重新执行 pm-info github collect 会只重试这些仓库")
     return EXIT_OK
 
 
@@ -624,6 +657,17 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _service_exit(exc: Exception) -> int:
+    """X、Notion、GitHub 的接口错误按 HTTP 状态分：401 是令牌问题（2）；429 和 5xx 是接口不可用（3）；其余是运行错误（1）。"""
+    if type(exc).__name__ in ("XApiError", "NotionError", "GitHubError"):
+        status = getattr(exc, "status", None)
+        if status == 401:
+            return EXIT_USAGE
+        if status is not None and (status == 429 or status >= 500):
+            return EXIT_UNAVAILABLE
+    return EXIT_ERROR
+
+
 def main(argv: list[str] | None = None, transport=None, sleep=None) -> int:
     """transport 和 sleep 只给离线测试用：换掉真实网络和真实等待。"""
     args = build_parser().parse_args(argv)
@@ -648,8 +692,14 @@ def main(argv: list[str] | None = None, transport=None, sleep=None) -> int:
         print(redact(f"文件读写出错：{exc}"), file=sys.stderr)
         return EXIT_ERROR
     except Exception as exc:                               # noqa: BLE001 - 兜底：给出脱敏后的错误，不打印堆栈
-        print(redact(f"运行出错：{type(exc).__name__}: {exc}"), file=sys.stderr)
-        return EXIT_ERROR
+        code = _service_exit(exc)
+        if code == EXIT_USAGE:
+            print(redact(f"参数错误：{exc}"), file=sys.stderr)
+        elif code == EXIT_UNAVAILABLE:
+            print(redact(f"接口不可用：{exc}"), file=sys.stderr)
+        else:
+            print(redact(f"运行出错：{type(exc).__name__}: {exc}"), file=sys.stderr)
+        return code
     finally:
         if ctx is not None:
             ctx.close()

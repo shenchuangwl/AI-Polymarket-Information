@@ -72,8 +72,10 @@ def fetch_oembed(http: Http, url: str | XUrl, endpoint: str = DEFAULT_ENDPOINT) 
         data = resp.json()
     except ValueError:
         return status_doc(xurl, "error", "嵌入接口返回的不是 JSON", code)
+    if not isinstance(data, dict):
+        return status_doc(xurl, "error", "嵌入接口返回的内容格式不对（不是对象）", code)
     html = data.get("html") or ""
-    if not html.strip():
+    if not isinstance(html, str) or not html.strip():
         return status_doc(xurl, "error", "嵌入接口返回了空内容", code)
     soup = BeautifulSoup(html, "html.parser")
     quote = soup.find("blockquote")

@@ -99,7 +99,9 @@ class NotionClient:
         resp = self.http.get(f"{self.base}/pages/{parent_id}", headers=self.headers)
         if resp.status_code == 200:
             return {"type": "page_id", "page_id": parent_id}, "title"
+        self._check_access(resp)
         resp = self.http.get(f"{self.base}/databases/{parent_id}", headers=self.headers)
+        self._check_access(resp)
         if resp.status_code == 200:
             sources = resp.json().get("data_sources") or []
             if not sources:
@@ -112,19 +114,45 @@ class NotionClient:
         raise NotionError("找不到 NOTION_PARENT_ID 指向的页面或数据库：请确认编号正确，"
                           "并且已在该位置的“连接”里加上这个集成", resp.status_code)
 
-    def _find_created_page(self, title: str, parent: dict) -> str | None:
-        """建页请求结果不确定时，按标题查一下是否其实已经建好。"""
+    @staticmethod
+    def _check_access(resp) -> None:
+        """令牌被拒绝、限速或服务端故障，都不是“找不到页面”：分开报告，命令行据此给出正确的退出码。"""
+        if resp.status_code == 401:
+            raise NotionError("Notion 拒绝了令牌（HTTP 401）：请检查 NOTION_TOKEN 是否正确、是否已过期", 401)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise NotionError(f"Notion 暂时不可用（HTTP {resp.status_code}），请稍后重试", resp.status_code)
+
+    @staticmethod
+    def _title_of(page: dict) -> str | None:
+        for prop in (page.get("properties") or {}).values():
+            if isinstance(prop, dict) and prop.get("type") == "title":
+                return "".join(t.get("plain_text") if t.get("plain_text") is not None
+                               else (t.get("text") or {}).get("content", "") for t in prop.get("title") or [])
+        return None
+
+    def _find_created_page(self, title: str, parent: dict, known: set[str] | None = None) -> str | None:
+        """建页请求结果不确定时，按标题查一下是否其实已经建好。
+
+        搜索是模糊匹配，会返回标题相近的其他页面：只认同一个父页面下、标题完全相同、
+        并且不是本地状态里已经记给别的帖子的页面。"""
         data = self.http.post(f"{self.base}/search", headers=self.headers,
                               json={"query": title, "filter": {"property": "object", "value": "page"},
                                     "page_size": 20})
         if data.status_code != 200:
             return None
         want = parent.get("page_id") or parent.get("data_source_id")
+        taken = {k.replace("-", "") for k in known or set()}
         for page in data.json().get("results") or []:
+            pid = page.get("id") or ""
+            if not pid or pid.replace("-", "") in taken or page.get("archived") or page.get("in_trash"):
+                continue
             p = page.get("parent") or {}
             got = p.get("page_id") or p.get("data_source_id") or p.get("database_id")
-            if got and want and got.replace("-", "") == want.replace("-", ""):
-                return page.get("id")
+            if not (got and want and got.replace("-", "") == want.replace("-", "")):
+                continue
+            if (self._title_of(page) or "").strip() != title.strip():
+                continue
+            return pid
         return None
 
     # ---- 保存 ----
@@ -150,11 +178,14 @@ class NotionClient:
             parent, title_prop = self.resolve_parent(parent_id)
             first = build_requests(doc, parent, title_prop, max_children=self.max_children,
                                    max_text=self.max_text)[0]
-            page_id, url, confirmed = self._create_page(first, parent, page_title(doc, self.max_text))
-            written = len(first["json"]["children"]) if confirmed else self.count_children(page_id)
+            known = {e["page_id"] for e in state.values() if e.get("page_id")}
+            page_id, url, confirmed = self._create_page(first, parent, page_title(doc, self.max_text), known)
             entry = {"page_id": page_id, "url": url, "content_hash": content_hash, "total": len(children),
-                     "written": written, "done": False, "updated_at": now_iso()}
+                     "written": 0, "done": False, "updated_at": now_iso()}
             state[doc.doc_id] = entry
+            self._save_state(state)                         # 页面编号一拿到就记下：后面再出错，重跑也不会建第二页
+            written = len(first["json"]["children"]) if confirmed else self.count_children(page_id)
+            entry.update(written=written, updated_at=now_iso())
             self._save_state(state)
         while written < len(children):
             part = children[written:written + self.max_children]
@@ -168,22 +199,28 @@ class NotionClient:
         self._save_state(state)
         return SaveOutcome(action, page_id, len(children), written, entry.get("url"))
 
-    def _create_page(self, req: dict, parent: dict, title: str) -> tuple[str, str | None, bool]:
+    def _create_page(self, req: dict, parent: dict, title: str,
+                     known: set[str] | None = None) -> tuple[str, str | None, bool]:
+        last = None
         for _ in range(self.max_unsure_retries + 1):
             resp, unsure = self._write("POST", "/pages", req["json"])
             if not unsure:
                 data = resp.json()
                 return data["id"], data.get("url"), True
-            found = self._find_created_page(title, parent)
+            last = resp.status_code if resp is not None else None
+            found = self._find_created_page(title, parent, known)
             if found:
                 return found, None, False                  # 已建好但响应丢了：块数以页面实际为准
-        raise NotionError("Notion 建页多次失败（服务端错误或网络中断），没有建成页面")
+        raise NotionError("Notion 建页多次失败（服务端错误或网络中断），没有建成页面", last or 503)
 
     def _append(self, page_id: str, part: list[dict], written_before: int) -> None:
+        last = None
         for _ in range(self.max_unsure_retries + 1):
-            _, unsure = self._write("PATCH", f"/blocks/{page_id}/children", {"children": part})
+            resp, unsure = self._write("PATCH", f"/blocks/{page_id}/children", {"children": part})
             if not unsure:
                 return
+            last = resp.status_code if resp is not None else None
             if self.count_children(page_id) >= written_before + len(part):
                 return                                     # 其实已经写进去了，不重发
-        raise NotionError("Notion 追加内容多次失败（服务端错误或网络中断）；已写入的部分保留，重新执行会从断点继续")
+        raise NotionError("Notion 追加内容多次失败（服务端错误或网络中断）；已写入的部分保留，重新执行会从断点继续",
+                          last or 503)

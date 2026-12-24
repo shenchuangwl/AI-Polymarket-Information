@@ -317,6 +317,9 @@ def hard_rules(rec: Mapping, f: Mapping, match: Mapping, malware: Mapping, vulns
     elif vulns.get("high_range"):
         r7 = ("conditional", "版本范围的下限存在高危漏洞（实际安装的版本可能已修复）：" + "、".join(
             f"{v['name']}≥{v['version']} {v['id']}" for v in vulns["high_range"][:5]))
+    elif vulns.get("unassessed"):
+        r7 = ("conditional", f"有 {len(vulns['unassessed'])} 条漏洞记录没能取到严重程度（查询失败或记录里没有等级），"
+                             "不能确认没有高危漏洞：" + "、".join(vulns["unassessed"][:5]))
     elif not vulns.get("checked"):
         r7 = ("conditional", "没有读到依赖清单，无法检查")
     else:
@@ -403,7 +406,7 @@ def stage_g(rec: Mapping, f: Mapping, reqs: Mapping, cfg: Mapping, routes_rules:
         malware["review_note"] = manual.get("reason", "")
     vulns = {"checked": osv.get("checked", 0), "error": osv.get("error"), "malicious": osv.get("malicious") or [],
              "high_pinned": [v for v in high if v["pinned"]], "high_range": [v for v in high if not v["pinned"]],
-             "all": osv.get("vulns") or []}
+             "unassessed": list(osv.get("unassessed") or []), "all": osv.get("vulns") or []}
     rules = hard_rules(rec, f, match, malware, vulns, cfg)
     risks = risk_mod.risk_matrix(rec, f["license_class"], malware, vulns, f["tests"],
                                  f["activity"]["days_since_push"], deps)

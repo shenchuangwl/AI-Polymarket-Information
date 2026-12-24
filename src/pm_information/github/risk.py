@@ -7,7 +7,7 @@ import re
 import tomllib
 from typing import Mapping
 
-from ..http import Http
+from ..http import Http, NetworkError
 
 _EXACT = re.compile(r"^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$")
 _VERSION = re.compile(r"\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?")
@@ -28,6 +28,17 @@ def _spec(spec: str) -> tuple[str | None, bool]:
     return (m.group(0), False) if m else (None, False)
 
 
+def _table_version(spec) -> str:
+    """依赖的版本写法：字符串；带 version 的表；Poetry 的“多个约束”列表（取第一个带 version 的）。"""
+    if isinstance(spec, str):
+        return spec
+    if isinstance(spec, dict):
+        return str(spec.get("version", ""))
+    if isinstance(spec, list):
+        return next((str(s["version"]) for s in spec if isinstance(s, dict) and s.get("version")), "")
+    return ""
+
+
 def parse_dependencies(manifests: Mapping[str, str]) -> list[dict]:
     deps: list[dict] = []
 
@@ -43,8 +54,11 @@ def parse_dependencies(manifests: Mapping[str, str]) -> list[dict]:
         try:
             if base == "package.json":
                 data = json.loads(text)
+                if not isinstance(data, dict):
+                    continue
                 for section in ("dependencies", "devDependencies", "optionalDependencies"):
-                    for name, spec in (data.get(section) or {}).items():
+                    block = data.get(section)
+                    for name, spec in (block.items() if isinstance(block, dict) else ()):
                         spec = str(spec)
                         if spec.startswith("npm:"):         # 别名：真正安装的是 npm:<包名>@<版本>
                             real, _, version = spec[4:].rpartition("@")
@@ -59,27 +73,33 @@ def parse_dependencies(manifests: Mapping[str, str]) -> list[dict]:
                         add("PyPI", m.group(1), spec, path)
             elif base == "pyproject.toml":
                 data = tomllib.loads(text)
-                for item in (data.get("project") or {}).get("dependencies") or []:
+                project = data.get("project") if isinstance(data.get("project"), dict) else {}
+                listed = project.get("dependencies")
+                for item in (listed if isinstance(listed, list) else ()):
+                    if not isinstance(item, str):
+                        continue
                     m = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*(.*)$", item)
                     if m:
                         spec = m.group(2).split(";")[0].strip()
                         add("PyPI", m.group(1), spec[2:] if spec.startswith("==") else spec, path)
-                poetry = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
-                for name, spec in poetry.items():
+                tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+                poetry = (tool.get("poetry") or {}).get("dependencies") if isinstance(tool.get("poetry"), dict) else {}
+                for name, spec in (poetry.items() if isinstance(poetry, dict) else ()):
                     if name.lower() != "python":
-                        add("PyPI", name, spec if isinstance(spec, str) else str((spec or {}).get("version", "")), path)
+                        add("PyPI", name, _table_version(spec), path)
             elif base == "Cargo.toml":
                 data = tomllib.loads(text)
-                for name, spec in (data.get("dependencies") or {}).items():
-                    spec = spec if isinstance(spec, str) else str((spec or {}).get("version", ""))
+                cargo = data.get("dependencies")
+                for name, spec in (cargo.items() if isinstance(cargo, dict) else ()):
+                    spec = _table_version(spec)
                     add("crates.io", name, spec, path)
                     if not spec.strip().startswith("="):    # Cargo 里不带 “=” 的版本号是 ^ 范围，不算锁定
                         deps[-1]["pinned"] = False
             elif base == "go.mod":
                 for m in re.finditer(r"^\s*(?:require\s+)?([\w./-]+\.[\w./-]+)\s+v(\d[^\s]*)", text, re.M):
                     add("Go", m.group(1), m.group(2), path)
-        except (ValueError, tomllib.TOMLDecodeError):
-            continue
+        except (ValueError, TypeError, AttributeError, tomllib.TOMLDecodeError):
+            continue                                       # 形状意外的清单：跳过它，不影响别的清单和别的仓库
     seen, out = set(), []
     for d in deps:
         key = (d["ecosystem"], d["name"].lower())
@@ -131,11 +151,14 @@ def _may_resolve_to(dep: dict, bad_versions: list[str], bad_ranges: list[tuple] 
     return out
 
 
-def _mal_detail(http: Http, vuln_id: str, name: str, endpoint: str) -> tuple[bool, list[str], list[tuple]]:
-    """恶意包记录的范围：(是否整个包都是恶意的, 受影响的具体版本, 受影响的版本区间)。"""
-    resp = http.get(endpoint.rstrip("/") + f"/vulns/{vuln_id}")
+def _mal_detail(http: Http, vuln_id: str, name: str, endpoint: str) -> tuple[bool, list[str], list[tuple]] | None:
+    """恶意包记录的范围：(是否整个包都是恶意的, 受影响的具体版本, 受影响的版本区间)。查不到详情返回 None。"""
+    try:
+        resp = http.get(endpoint.rstrip("/") + f"/vulns/{vuln_id}")
+    except NetworkError:
+        return None
     if resp.status_code != 200:
-        return True, [], []                               # 查不到详情时按最坏情况处理
+        return None                                       # 查询失败不等于“整个包是恶意包”：交给调用方标成待复核
     whole, versions, ranges = False, [], []
     for a in resp.json().get("affected") or []:
         if ((a.get("package") or {}).get("name") or "").lower() != name.lower():
@@ -196,9 +219,13 @@ def osv_query(http: Http, deps: list[dict], endpoint: str, max_packages: int = 6
         if at_version.get((d["ecosystem"], d["name"])) and d["pinned"]:
             out["malicious"].append(hit)                   # 锁定的版本本身就在恶意记录里
             continue
-        whole, bad_versions, bad_ranges = False, [], []
+        whole, bad_versions, bad_ranges, lookup_failed = False, [], [], False
         for vid in mal[:3]:
-            w, versions, ranges = _mal_detail(http, vid, d["name"], endpoint)
+            detail = _mal_detail(http, vid, d["name"], endpoint)
+            if detail is None:
+                lookup_failed = True
+                continue
+            w, versions, ranges = detail
             whole = whole or w
             bad_versions += versions
             bad_ranges += ranges
@@ -206,6 +233,10 @@ def osv_query(http: Http, deps: list[dict], endpoint: str, max_packages: int = 6
         may = _may_resolve_to(d, bad_versions, bad_ranges)
         if whole or (d["pinned"] and may):
             out["malicious"].append(hit)                   # 整个包是恶意的，或锁定的版本正好受影响
+        elif lookup_failed and not bad_versions and not bad_ranges:
+            # 有恶意记录，但查不到它影响哪些版本：既不能说是恶意包，也不能放过，标成疑似、等人工复核
+            out["compromised"].append({**hit, "bad_versions": [], "lookup_failed": True,
+                                       "may_resolve": ["查不到恶意记录的详情，无法确认受影响的版本"]})
         else:
             shown = bad_versions[:10] + [f"{lo}–{hi or '最新'}" for lo, hi, _ in bad_ranges[:5]]
             out["compromised"].append({**hit, "bad_versions": shown, "may_resolve": may[:5]})
@@ -221,7 +252,11 @@ def osv_package(http: Http, name: str, ecosystem: str, endpoint: str) -> list[st
 
 
 def osv_severity(http: Http, vuln_id: str, endpoint: str) -> str:
-    resp = http.get(endpoint.rstrip("/") + f"/vulns/{vuln_id}")
+    """严重程度：CRITICAL / HIGH / MODERATE / LOW；查不到或记录里没有等级时是 UNKNOWN（不能当成不严重）。"""
+    try:
+        resp = http.get(endpoint.rstrip("/") + f"/vulns/{vuln_id}")
+    except NetworkError:
+        return "UNKNOWN"
     if resp.status_code != 200:
         return "UNKNOWN"
     data = resp.json()
@@ -236,19 +271,31 @@ def osv_severity(http: Http, vuln_id: str, endpoint: str) -> str:
     return "UNKNOWN"
 
 
-def high_vulns(http: Http, osv: Mapping, endpoint: str, limit: int = 8) -> list[dict]:
-    """对带版本号查到的漏洞，取前几个的严重程度；只返回高危和严重的。"""
-    out, budget = [], limit
+def assess_vulns(http: Http, osv: Mapping, endpoint: str, limit: int = 200) -> tuple[list[dict], list[str]]:
+    """对带版本号查到的漏洞逐个取严重程度。返回 (高危和严重的, 没能评估的编号)。
+
+    没能评估的：超过查询上限的、详情查不到的、记录里没有等级的。有这样的编号时不能说“没有高危漏洞”。"""
+    high, unassessed, budget, cache = [], [], limit, {}
     for hit in osv.get("vulns") or []:
         for vid in hit["ids"]:
-            if budget <= 0:
-                return out
-            budget -= 1
-            sev = osv_severity(http, vid, endpoint)
-            if sev in ("HIGH", "CRITICAL"):
-                out.append({"id": vid, "severity": sev, "name": hit["name"], "version": hit["version"],
-                            "pinned": hit["pinned"]})
-    return out
+            if vid not in cache:
+                if budget <= 0:
+                    unassessed.append(vid)
+                    continue
+                budget -= 1
+                cache[vid] = osv_severity(http, vid, endpoint)
+            sev = cache[vid]
+            if sev == "UNKNOWN":
+                unassessed.append(vid)
+            elif sev in ("HIGH", "CRITICAL"):
+                high.append({"id": vid, "severity": sev, "name": hit["name"], "version": hit["version"],
+                             "pinned": hit["pinned"]})
+    return high, sorted(set(unassessed))
+
+
+def high_vulns(http: Http, osv: Mapping, endpoint: str, limit: int = 200) -> list[dict]:
+    """只要高危和严重的那部分（见 assess_vulns）。"""
+    return assess_vulns(http, osv, endpoint, limit)[0]
 
 
 # ---------------------------------------------------------------- 恶意代码迹象
@@ -299,8 +346,11 @@ def malware_scan(rec: Mapping, deps: list[dict], osv: Mapping, cfg: Mapping, lin
         if not path.endswith("package.json") or not text:
             continue
         try:
-            scripts = json.loads(text).get("scripts") or {}
+            data = json.loads(text)
+            scripts = data.get("scripts") if isinstance(data, dict) else None
         except ValueError:
+            continue
+        if not isinstance(scripts, dict):                  # scripts 写成字符串或别的形状：没有可检查的钩子
             continue
         for hook in list(m.get("install_hooks") or []) + ["prepare"]:
             cmd = str(scripts.get(hook) or "").strip()

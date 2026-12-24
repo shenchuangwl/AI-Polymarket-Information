@@ -105,11 +105,12 @@ class CheckResult:
 def check(text: str, evidence: dict[str, dict]) -> CheckResult:
     res = CheckResult()
     lines = text.replace("\r\n", "\n").split("\n")
-    in_code = False
+    in_code, fence_line = False, 0
     for no, raw in enumerate(lines, 1):
         line = raw.strip()
         if line.startswith("```"):
             in_code = not in_code
+            fence_line = no
             continue
         if in_code or not line or line.startswith("#") or line.startswith(">"):
             continue
@@ -133,6 +134,8 @@ def check(text: str, evidence: dict[str, dict]) -> CheckResult:
         lost = sorted(_numbers(body) - _numbers(cited))
         if lost:
             res.problems.append(f"第 {no} 行：数字 {', '.join(lost)} 在所引片段里找不到")
+    if in_code:
+        res.problems.append(f"第 {fence_line} 行：代码块没有结束（缺少配对的 ```），它后面的内容都没有检查")
     if res.conclusions == 0:
         res.problems.append("文档里没有任何结论行")
     return res

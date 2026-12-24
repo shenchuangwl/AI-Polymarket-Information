@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -35,6 +36,7 @@ class Http:
         self.min_interval = dict(min_interval or {})
         self._sleep, self._clock = sleep, clock
         self._last: dict[str, float] = {}
+        self._lock = threading.Lock()
         self.requests_made = 0
 
     def close(self) -> None:
@@ -44,11 +46,13 @@ class Http:
         gap = self.min_interval.get(host, self.min_interval.get("*", 0.0))
         if gap <= 0:
             return
-        last = self._last.get(host)
-        now = self._clock()
-        if last is not None and now - last < gap:
-            self._sleep(gap - (now - last))
-        self._last[host] = self._clock()
+        with self._lock:                                  # 多个线程同时来：每人领一个时间槽，相邻两个至少隔 gap
+            now = self._clock()
+            last = self._last.get(host)
+            slot = now if last is None else max(now, last + gap)
+            self._last[host] = slot
+        if slot > now:
+            self._sleep(slot - now)
 
     def _wait_for(self, resp: httpx.Response | None, attempt: int) -> float:
         if resp is not None:

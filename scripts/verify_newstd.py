@@ -76,7 +76,8 @@ def main() -> int:
     step("doctor", code == 0, {"exit_code": code})
 
     # 2 x-search
-    no_token_env = {k: v for k, v in os.environ.items() if k != "X_BEARER_TOKEN"}
+    # “没有令牌”的检查：去掉环境变量还不够，当前目录的 .env 也不能读，否则会真的发起计费的检索
+    no_token_env = {**{k: v for k, v in os.environ.items() if k != "X_BEARER_TOKEN"}, "PM_INFO_NO_DOTENV": "1"}
     code_nt, text_nt = run(out, "x", "search", *sum((["--query", q] for q in QUERIES), []), env=no_token_env)
     hint_ok = code_nt == 2 and "--links" in text_nt
     code, text = run(out, "x", "search", *sum((["--query", q] for q in QUERIES), []), "--links", args.links,
@@ -153,7 +154,10 @@ def main() -> int:
     else:
         codes = {}
         codes["search"], _ = run(out, "github", "search", "--timeframe", "5m")
-        codes["collect"], _ = run(out, "github", "collect", *(["--limit", "40"] if args.quick else []))
+        collect_args = ["github", "collect", *(["--limit", "40"] if args.quick else [])]
+        codes["collect"], _ = run(out, *collect_args)
+        if codes["collect"] == 4:                          # 有仓库遇到限速或服务端临时错误：再执行一次，只会重试这些
+            codes["collect"], _ = run(out, *collect_args)
         codes["evaluate"], _ = run(out, "github", "evaluate", "--timeframe", "5m")
         codes["report"], _ = run(out, "github", "report")
         gh = out / "github"

@@ -22,9 +22,11 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         print("找不到 pm_information：请先在仓库目录执行 pip install -e .", file=sys.stderr)
         return 1
-    load_env_file(".env")
+    if os.environ.get("PM_INFO_NO_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
+        load_env_file(".env")
     args = ["x", "save", *argv]
-    if "--to" not in argv and os.environ.get("NOTION_TOKEN") and os.environ.get("NOTION_PARENT_ID"):
+    chose = any(a == "--to" or a.startswith("--to=") for a in argv)       # 两种写法都算用户自己选了去向
+    if not chose and os.environ.get("NOTION_TOKEN") and os.environ.get("NOTION_PARENT_ID"):
         args += ["--to", "notion"]
     return cli_main(args)
 

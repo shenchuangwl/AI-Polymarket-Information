@@ -288,7 +288,7 @@ https://x.com/Polymarket/status/2022343906168623112
 | `pm-info routes [--out 文件]` | 策略路线归类 |
 | `pm-info wallets export [--out 文件]` | 钱包清单 |
 
-退出码：`0` 成功；`1` 运行错误；`2` 参数错误或缺少前提（例如没有令牌）；`3` 接口不可用（连不上、一直超时）；`4` 检查未通过或部分条目失败。
+退出码：`0` 成功；`1` 运行错误；`2` 参数错误或缺少前提（例如没有令牌、令牌被拒绝）；`3` 接口不可用（连不上、一直超时，或对方返回 429、5xx）；`4` 检查未通过或部分条目失败。
 
 ## 配置与环境变量
 
@@ -299,6 +299,7 @@ https://x.com/Polymarket/status/2022343906168623112
 | `X_BEARER_TOKEN` | X 官方 API：`--adapter api` 和 `x search` | 用默认适配器和链接清单 |
 | `NOTION_TOKEN`、`NOTION_PARENT_ID` | `--to notion` 真实写入 | 只能 `--dry-run` |
 | `GITHUB_TOKEN` | GitHub API（只读） | 每小时只有 60 次请求，跑不完评估 |
+| `PM_INFO_NO_DOTENV` | 设为 `1` 时不读取当前目录的 `.env`（只用环境变量）。想确认“没有令牌”时的行为、又不想动 `.env` 时用 | 照常读取 `.env` |
 
 其余设置在 TOML 配置里。包内默认值是 `src/pm_information/defaults/config.toml`；自己的配置只写要改的键，示例见 `config/config.example.toml`：
 
@@ -367,6 +368,10 @@ GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py       
 | `文件里没有编号为 … 的帖子` | 链接和保存的网页不是同一条帖子 |
 | `正文被折叠（显示更多）` 的告警 | 在浏览器里展开全文后重新保存 |
 | GitHub 步骤很慢或提示额度用完 | 设置 `GITHUB_TOKEN`；额度用完时工具会按接口给的重置时间等待 |
+| `有 N 个仓库采集失败（临时错误）`，退出码 4 | 这些仓库采集时遇到限速或 GitHub 服务端错误，记录标为 `error`，不参加评估。重新执行 `pm-info github collect`，只会重试这些仓库 |
+| 保存网页后提示 `没有解析出任何正文或媒体`，完整度是 `partial` | X 的页面结构变了，或网页没有保存完整。重新保存再试；仍然不行说明解析规则需要更新 |
+| `Notion 拒绝了令牌（HTTP 401）`，退出码 2 | `NOTION_TOKEN` 不对或已过期 |
+| `Notion 暂时不可用` / `X 官方 API 返回 HTTP 5xx`，退出码 3 | 对方服务限速或故障，稍后重试。批量保存、链接检查和付费检索在出错前取到的结果都已写入输出目录 |
 | `Notion 写入失败：HTTP 4xx` | 检查令牌，以及目标位置的“连接”里是否加了这个集成 |
 | 写 Notion 中途断了 | 直接重新执行同一条命令，会从没写的块继续 |
 | `evidence check` 报数字找不到 | 结论里的数字不在所引片段里：改引用、改数字，或把推导写成 `> ` 开头的编者说明 |

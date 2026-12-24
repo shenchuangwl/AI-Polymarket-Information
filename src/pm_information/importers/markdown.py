@@ -49,9 +49,8 @@ def _front_matter(lines: list[str]) -> tuple[dict, int]:
     for i in range(1, min(len(lines), 40)):
         if lines[i].strip() == "---":
             return meta, i + 1
-        key, sep, value = lines[i].partition(":")
-        if not sep:
-            key, sep, value = lines[i].partition("：")
+        m = re.match(r"^([^:：]*)[:：](.*)$", lines[i])     # 半角、全角冒号哪个在前就按哪个分，值里可以再有冒号（网址、时间）
+        key, value = (m.group(1), m.group(2)) if m else (lines[i], "")
         field = _META_KEYS.get(key.strip().lower())
         if field and value.strip():
             meta[field] = value.strip()

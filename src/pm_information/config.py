@@ -86,6 +86,13 @@ def secret(name: str, environ: Mapping[str, str] | None = None) -> str | None:
     return value
 
 
+def register_known_secrets(environ: Mapping[str, str] | None = None) -> None:
+    """启动时把已知的密钥变量都登记给脱敏函数，不等到第一次使用。"""
+    env = os.environ if environ is None else environ
+    for name in SECRET_VARS:
+        register_secret(env.get(name) or None)
+
+
 def out_dir(cfg: Mapping, override: str | None = None) -> Path:
     return Path(override or (cfg.get("general") or {}).get("out_dir") or "out")
 

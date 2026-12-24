@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,28 +53,60 @@ class GitHub:
     def __init__(self, http: Http, token: str | None, base: str = "https://api.github.com",
                  sleep: Callable[[float], None] = time.sleep):
         self.http, self.base, self.sleep = http, base.rstrip("/"), sleep
+        self._local = threading.local()                  # 每个线程正在采集的那个仓库里，暂时失败的请求
         self.headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
         self.calls = 0
 
+    def begin(self) -> None:
+        """开始采集一个仓库：清空这个线程的“暂时失败”清单。"""
+        self._local.failed = []
+
+    def failed(self) -> list[str]:
+        return list(getattr(self._local, "failed", []))
+
+    @staticmethod
+    def _rate_limited(resp) -> bool:
+        """403 有两种：真的禁止访问，或者触发了限速（次级限速也用 403）。后一种是暂时的。"""
+        if resp.status_code == 429:
+            return True
+        if resp.status_code != 403:
+            return False
+        if resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Remaining") == "0":
+            return True
+        return bool(re.search(r"rate limit|abuse", resp.text or "", re.I))
+
     def get(self, path: str, params: dict | None = None):
-        """返回 (状态码, JSON 或 None)。额度用完时按服务端给的重置时间等待后再试一次。"""
+        """返回 (状态码, JSON 或 None)。额度用完或触发限速时，按服务端给的时间等待后再试一次。
+
+        限速造成的 403 统一报成 429；429 和 5xx 记进“暂时失败”清单，调用方据此把记录标为待重试。"""
         for attempt in range(2):
             self.calls += 1
             resp = self.http.get(self.base + path, headers=self.headers, params=params)
-            if resp.status_code in (403, 429) and resp.headers.get("X-RateLimit-Remaining") == "0" and attempt == 0:
-                reset = float(resp.headers.get("X-RateLimit-Reset") or 0)
-                wait = min(max(reset - time.time() + 2, 5), 3700)
-                log.warning("GitHub 额度用完，等待 %.0f 秒", wait)
+            if self._rate_limited(resp) and attempt == 0:
+                if resp.headers.get("X-RateLimit-Remaining") == "0":
+                    reset = float(resp.headers.get("X-RateLimit-Reset") or 0)
+                    wait = min(max(reset - time.time() + 2, 5), 3700)
+                else:
+                    try:
+                        wait = min(max(float(resp.headers.get("Retry-After") or 60), 1), 3700)
+                    except ValueError:
+                        wait = 60.0
+                log.warning("GitHub 限速，等待 %.0f 秒", wait)
                 self.sleep(wait)
                 continue
             break
+        status = 429 if self._rate_limited(resp) else resp.status_code
+        if status == 429 or status >= 500:
+            if not hasattr(self._local, "failed"):
+                self._local.failed = []
+            self._local.failed.append(f"{path} HTTP {resp.status_code}")
         try:
             data = resp.json() if resp.content else None
         except ValueError:
             data = None
-        return resp.status_code, data
+        return status, data
 
     def blob(self, full_name: str, sha: str) -> str | None:
         status, data = self.get(f"/repos/{full_name}/git/blobs/{sha}")
@@ -133,7 +166,8 @@ def collect_basic(gh: GitHub, rec: dict, cfg: Mapping, now: datetime | None = No
     status, commit = gh.get(f"/repos/{full}/commits/{branch}")
     if status != 200 or not isinstance(commit, dict):
         rec["level"] = "meta"
-        rec["collect_note"] = f"取不到默认分支的提交（HTTP {status}），可能是空仓库"
+        rec["collect_note"] = (f"取不到默认分支的提交（HTTP {status}）："
+                               + ("空仓库" if status == 409 else "可能是空仓库或默认分支不存在"))
         return rec
     sha = commit["sha"]
     rec["commit_sha"] = sha
@@ -217,11 +251,13 @@ def pick_source_files(rec: Mapping, limit: int, max_bytes: int) -> list[str]:
     hooked: list[str] = []
     for text in (rec.get("manifests") or {}).values():
         try:
-            scripts = (json.loads(text).get("scripts") or {}) if text.lstrip().startswith("{") else {}
+            data = json.loads(text) if text.lstrip().startswith("{") else {}
+            scripts = (data.get("scripts") or {}) if isinstance(data, dict) else {}
         except ValueError:
             scripts = {}
         for key in ("preinstall", "install", "postinstall", "prepare"):
-            for m in re.finditer(r"[\w./-]+\.(?:mjs|cjs|mts|cts|tsx|js|ts|sh|py)\b", str(scripts.get(key, ""))):
+            for m in re.finditer(r"[\w./-]+\.(?:mjs|cjs|mts|cts|tsx|js|ts|sh|py)\b",
+                             str(scripts.get(key, "") if isinstance(scripts, dict) else "")):
                 hooked.append(m.group(0).lstrip("./"))
     paths = {e["path"] for e in tree}
     picked = [p for p in dict.fromkeys(hooked) if p in paths]
@@ -292,10 +328,15 @@ def _collect_one(gh: GitHub, cand: Mapping, out_dir: str | Path, cfg: Mapping, r
                  now: datetime | None) -> tuple[dict, bool]:
     rec = None if refresh else load_record(out_dir, cand["full_name"])
     if rec is None or rec.get("status") == "error":
+        gh.begin()
         rec = collect_meta(gh, cand)
         is_seed = "seed" in rec["sources"]
         if rec["status"] in ("ok", "archived") and (is_seed or not gate_by_meta(rec, cfg, now)):
             collect_basic(gh, rec, cfg, now)
+        failed = gh.failed()
+        if failed:          # 限速或服务端错误造成的缺口不是这个仓库的真实情况：标成 error，下次执行会重新采集
+            rec["status"] = "error"
+            rec["collect_note"] = "这些请求暂时失败，下次执行会重新采集：" + "；".join(failed[:5])
         save_record(out_dir, rec)
         return rec, True
     # 已有记录：以最新的候选信息为准（来源、类别可能变了）
@@ -332,7 +373,12 @@ def collect_all(gh: GitHub, candidates: list[Mapping], out_dir: str | Path, cfg:
         targets = [by_name[n] for n in dict.fromkeys(wanted) if by_name[n].get("level") != "deep"]
 
         def deepen(rec: dict) -> dict:
+            gh.begin()
             collect_sources(gh, rec, cfg)
+            failed = gh.failed()
+            if failed:                                    # 源码没读全：不算读过，下次执行再读
+                rec["level"] = "basic"
+                rec["collect_note"] = "读源码时这些请求暂时失败，下次执行会重读：" + "；".join(failed[:5])
             save_record(out_dir, rec)
             return rec
         for i, rec in enumerate(pool.map(deepen, targets), 1):

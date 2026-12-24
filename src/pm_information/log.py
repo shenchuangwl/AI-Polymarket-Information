@@ -5,24 +5,32 @@ from __future__ import annotations
 import logging
 import re
 import sys
+from urllib.parse import quote, quote_plus
 
 _SECRETS: set[str] = set()
 
+# 名字里带这些词的键，后面的值一律隐去（X_BEARER_TOKEN=…、"access_token": "…"、?key=… 等）
+_KEY = r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|mnemonic)[A-Za-z0-9_.-]*"
 _PATTERNS = [
+    (re.compile(r"(?i)(authorization\"?\s*[:=]\s*\"?(?:bearer|basic|token)\s+)[^\"\s,}]+"), r"\1***"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._%~+/=-]{8,}"), r"\1***"),
     (re.compile(r"\b(?:ntn_|secret_)[A-Za-z0-9]{8,}"), "***"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}"), "***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "***"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "***"),
-    (re.compile(r"(?i)\b((?:api[_-]?key|apikey|access[_-]?token|token|secret|password)=)[^&\s\"']+"), r"\1***"),
-    (re.compile(r"(?i)(\"?(?:authorization|x-api-key)\"?\s*[:=]\s*\"?)[^\"\s,}]+"), r"\1***"),
+    (re.compile(r"(?i)(\"" + _KEY + r"\"\s*:\s*\")[^\"]+"), r"\1***"),                 # JSON："token": "…"
+    (re.compile(r"(?i)((?<![A-Za-z0-9])" + _KEY + r"\s*[=:]\s*)(?!\*\*\*)[^&\s\"',}]+"), r"\1***"),   # KEY=… / KEY: …
+    (re.compile(r"(?i)([?&]key=)[^&\s\"']+"), r"\1***"),
+    (re.compile(r"(?i)(\"?(?:authorization|x-api-key)\"?\s*[:=]\s*\"?)(?!\*\*\*|bearer |basic |token )[^\"\s,}]+"),
+     r"\1***"),
+    (re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+(@)"), r"\1***\2"),      # 地址里的 用户:口令@
 ]
 
 
 def register_secret(value: str | None) -> None:
-    """登记一个运行时读到的密钥值；之后任何输出里出现它都会被替换。"""
+    """登记一个运行时读到的密钥值；之后任何输出里出现它（包括 URL 编码后的写法）都会被替换。"""
     if value and len(value) >= 6:
-        _SECRETS.add(value)
+        _SECRETS.update({value, quote(value, safe=""), quote_plus(value)})
 
 
 def redact(text: object) -> str:
