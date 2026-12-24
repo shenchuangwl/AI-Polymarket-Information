@@ -7,7 +7,7 @@
     "timeframe": "5m",
     "market_period_seconds": 300
   },
-  "started_at": "2026-12-24T07:22:54Z",
+  "started_at": "2026-12-24T07:44:56Z",
   "steps": [
     {
       "step": "doctor",
@@ -99,14 +99,15 @@
       },
       "full_records": 138,
       "f_complete": 138,
-      "f_not_eliminated": 76,
+      "f_not_eliminated": 127,
       "grades": {
-        "A": 21,
-        "B": 12,
-        "C": 22,
-        "D": 21
+        "A": 25,
+        "B": 15,
+        "C": 33,
+        "D": 54
       },
       "key_strategy": [
+        "agent-next/polymarket-paper-trader",
         "TorchTrade/torchtrade",
         "dexorynlabs/polymarket-trading-bots",
         "MrFadiAi/Polymarket-bot",
@@ -115,19 +116,18 @@
         "sigma-quantiphi/polymarket-pandas",
         "cyl19970726/poly-sdk",
         "VGabriel45/polymarket-btc-lag-bot",
-        "chneller/polymarket-bot",
-        "kachence/polymm"
+        "chneller/polymarket-bot"
       ],
       "key_data": [
         "pselamy/polymarket-insider-tracker",
         "valory-xyz/trader",
         "Polymarket/py-sdk",
-        "laoshalab/polymirror",
-        "Ashutosh0x/rust-finance"
+        "southerncoder/my-Trading-Agents",
+        "laoshalab/polymirror"
       ],
       "malware": {
-        "clean": 12,
-        "review": 3,
+        "clean": 10,
+        "review": 5,
         "fail": 0
       },
       "reports": [
@@ -142,6 +142,6 @@
     }
   ],
   "version": "0.0.0",
-  "finished_at": "2026-12-24T07:32:31Z",
+  "finished_at": "2026-12-24T08:02:24Z",
   "result": "passed"
 }

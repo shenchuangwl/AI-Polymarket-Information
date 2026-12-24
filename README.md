@@ -341,7 +341,7 @@ git clone https://github.com/shenchuangwl/AI-Polymarket-Information.git
 cd AI-Polymarket-Information
 python3 -m venv .venv && .venv/bin/python -m pip install -e ".[test]"
 .venv/bin/python -m pytest                                  # 离线测试，不访问网络
-GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py           # 全部步骤，约 10 分钟
+GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py           # 全部步骤，约 10–20 分钟（取决于 GitHub 接口的速度）
 .venv/bin/python scripts/verify_newstd.py --skip-github     # 不带令牌时：跳过 GitHub 步骤，约 1 分钟
 ```
 
