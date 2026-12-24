@@ -7,7 +7,7 @@
     "timeframe": "5m",
     "market_period_seconds": 300
   },
-  "started_at": "2026-12-24T07:44:56Z",
+  "started_at": "2026-12-24T08:08:17Z",
   "steps": [
     {
       "step": "doctor",
@@ -141,7 +141,7 @@
       ]
     }
   ],
-  "version": "0.0.0",
-  "finished_at": "2026-12-24T08:02:24Z",
+  "version": "1.0.0",
+  "finished_at": "2026-12-24T08:18:10Z",
   "result": "passed"
 }
