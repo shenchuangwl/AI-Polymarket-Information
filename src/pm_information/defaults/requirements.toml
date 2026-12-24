@@ -12,7 +12,7 @@ evidence_terms = ['order ?book', 'websocket|wss://', 'price[_ ]?history|historic
 id = "polymarket_api"
 name = "Polymarket 接口"
 points = 10
-evidence_terms = ['py[-_]clob[-_]client|clob[-_]client|@polymarket/|polymarket[-_]sdk|py[-_]sdk|ts[-_]sdk', 'clob\.polymarket\.com', 'gamma-api\.polymarket\.com', 'data-api\.polymarket\.com', 'ws-subscriptions-clob']
+evidence_terms = ['py[-_]clob[-_]client|clob[-_]client|@polymarket/|polymarket[-_]sdk|polymarket[-_/]py[-_]sdk|polymarket[-_/]ts[-_]sdk', 'clob\.polymarket\.com', 'gamma-api\.polymarket\.com', 'data-api\.polymarket\.com', 'ws-subscriptions-clob', 'polymarket[_-]?(?:client|api|clob|gamma|exchange|trader|ws|feed|order|market)|Polymarket(?:Client|Api|API|Exchange|Clob|Trader|Feed)']
 
 [[feature]]
 id = "backtest"

@@ -77,8 +77,7 @@ def test_search_from_link_list_filters_by_keyword(make_http):
     assert [c.status for c in checks] == ["ok", "ok", "ok", "unavailable", "not_found", "not_a_post"]
     assert checks[1].note == "与前面的链接是同一条帖子"
     hits = [(r["query"], r["post_id"]) for r in rows if r["matched"] == "yes"]
-    assert hits == [("polymarket crypto 5min", "11111111"), ("polymarket btc 5min", "11111111"),
-                    ("polymarket crypto 5min", "11111111"), ("polymarket btc 5min", "11111111")]
+    assert hits == [("polymarket crypto 5min", "11111111"), ("polymarket btc 5min", "11111111")]   # 重复的链接只记一次
     missed = [r["post_id"] for r in rows if r["matched"] == "no"]
     assert missed == ["22222222", "33333333", "44444444", ""]
     table = xs.checks_csv(checks)

@@ -19,8 +19,19 @@ COVERAGE_RX = re.compile(r"codecov|coveralls|pytest-cov|--cov\b|\bnyc\b|\bc8\b|t
                          re.I)
 NONCOMMERCIAL_RX = re.compile(r"non-?commercial|CC[ -]BY[ -]NC|Business Source License|all rights reserved|proprietary",
                               re.I)
-TF_PATTERNS = {"5m": [r"(?<![0-9])5[-_ ]?(?:m|min|minute)s?\b", r"updown-5m", r"5\s*分钟"],
-               "15m": [r"(?<![0-9])15[-_ ]?(?:m|min|minute)s?\b", r"updown-15m|up-or-down-15m", r"15\s*分钟"]}
+_TF_NEAR = r"(?:markets?|windows?|rounds?|up|btc|bitcoin|crypto|eth|sol|xrp|polymarket|binary|contracts?|updown|candles?)"
+_TF_BEFORE = r"(?:btc|bitcoin|crypto|eth|sol|xrp|polymarket|up/?down|updown|up or down)"
+
+
+def _tf_patterns(n: str) -> list[str]:
+    """周期的写法要和市场有关的词挨在一起才算（例如 “BTC 5m”“5-minute markets”“updown-5m”），
+    否则任何带 5 分钟 K 线的通用交易库都会被算成相关。"""
+    unit = rf"(?<![0-9]){n}[-_ ]?(?:m|min|minute)s?"
+    return [rf"up(?:-or-)?down-{n}m|{n}m-updown", rf"{unit}[-_ ]{_TF_NEAR}", rf"{_TF_BEFORE}[-_ ]?{unit}\b",
+            rf"{n}\s*分钟"]
+
+
+TF_PATTERNS = {"5m": _tf_patterns("5"), "15m": _tf_patterns("15")}
 UPDOWN_PATTERNS = [r"up[-_ ]?down|up[-_ ]or[-_ ]down|涨跌"]
 
 
@@ -163,11 +174,9 @@ def stage_f(rec: Mapping, reqs: Mapping, cfg: Mapping, now: datetime | None = No
                                 "score": round(feat["points"] * ev.strength, 2), **ev.as_dict()}
     out["function"] = function
     out["function_total"] = round(sum(f["score"] for f in function.values()), 2)
-    if out["complete"]:
-        key = function.get("polymarket_api", {}).get("strength", 0)
-        others = max((function.get(k, {}).get("strength", 0) for k in ("data", "execution")), default=0)
-        if key == 0 and others == 0:
-            out["gates"].append("缺少关键模块且难以扩展（没有 Polymarket 接口、数据或执行的任何证据）")
+    if out["complete"] and function.get("polymarket_api", {}).get("strength", 0) == 0:
+        # 关键模块就是 Polymarket 接口：描述、README、依赖和代码里都找不到它，说明这是别的题材的项目
+        out["gates"].append("缺少关键模块且难以扩展（找不到 Polymarket 接口的任何证据）")
     push = 0 if days is None else 10 if days <= 30 else 8 if days <= 90 else 5 if days <= 180 else 2 if days <= 365 else 0
     c90 = rec.get("commits_90d", 0)
     contrib = rec.get("contributors", 0)
@@ -329,8 +338,9 @@ def timeframe_relevance(rec: Mapping, timeframe: str) -> dict:
 
 
 def route_fit(rec: Mapping, routes_rules: Mapping) -> dict:
+    sources = "\n".join(t for p, t in (rec.get("source_files") or {}).items() if not is_test(p))[:200000]
     text = "\n".join([rec.get("description") or "", " ".join(rec.get("topics") or []), rec.get("readme") or ""]
-                     + [p for p in (e["path"] for e in rec.get("tree") or []) if is_code(p)][:400])
+                     + [p for p in (e["path"] for e in rec.get("tree") or []) if is_code(p)][:400] + [sources])
     hits = [h for h in score_text(text, routes_rules) if h.route in ("A", "B", "C")]
     min_score = float((routes_rules.get("settings") or {}).get("min_score", 2.0))
     matched = [h for h in hits if h.score >= min_score]
@@ -338,6 +348,37 @@ def route_fit(rec: Mapping, routes_rules: Mapping) -> dict:
             "primary": matched[0].route if matched else None,
             "basis": {h.route: [b["label"] for b in h.basis] for h in matched},
             "best": max((h.score for h in hits), default=0.0)}
+
+
+def select_key(records: list[Mapping], f_all: Mapping[str, Mapping], cfg: Mapping, timeframe: str,
+               scale: int = 1, focus: list[str] | tuple[str, ...] = ()) -> dict:
+    """选重点项目：按阶段 F 总分取前列（策略类前 N 个、数据类前 M 个）。
+
+    策略类另有一个前提：与所选周期的涨跌市场有关联。F 总分里有 65 分与题材无关，不加这个前提会选出通用交易库；
+    有关联的不够时，再用其余的按总分补足（filler），并在结果里标出来。scale 用来多取几倍（采集时预留余量）。
+    focus 是用户点名要深评的仓库：只要有完整记录就加入，即使排名靠后或被门槛淘汰（报告里会写明门槛）。
+    """
+    gcfg = cfg.get("github") or {}
+    by_name = {r["requested"]: r for r in records}
+    ranked = sorted((n for n, f in f_all.items() if f["complete"] and not f["eliminated"]),
+                    key=lambda n: (-f_all[n]["total"], n.lower()))
+    min_rel = float(gcfg.get("key_min_relevance", 0.5))
+    n_s, n_d = int(gcfg.get("key_strategy", 10)) * scale, int(gcfg.get("key_data", 5)) * scale
+    strategy = [n for n in ranked if by_name[n].get("category") != "data"]
+    relevance = {n: timeframe_relevance(by_name[n], timeframe)["value"] for n in strategy}
+    on_topic = [n for n in strategy if relevance[n] >= min_rel]
+    filler = [n for n in strategy if relevance[n] < min_rel][: max(n_s - len(on_topic), 0)]
+    key_s = on_topic[:n_s] + filler
+    key_d = [n for n in ranked if by_name[n].get("category") == "data"][:n_d]
+    wanted = {f.lower() for f in focus}
+    added = []
+    for r in records:
+        names = {r["requested"].lower(), (r.get("full_name") or "").lower(), (r.get("renamed_from") or "").lower()}
+        if wanted & names and f_all.get(r["requested"], {}).get("complete") and r["requested"] not in key_s + key_d:
+            (key_d if r.get("category") == "data" else key_s).append(r["requested"])
+            added.append(r["requested"])
+    return {"ranked": ranked, "strategy": key_s, "filler": filler, "on_topic": len(on_topic), "data": key_d,
+            "min_relevance": min_rel, "focus_added": added}
 
 
 def _score5(x: float) -> int:
@@ -395,7 +436,10 @@ def stage_g(rec: Mapping, f: Mapping, reqs: Mapping, cfg: Mapping, routes_rules:
     no_fail = all(r["result"] != "fail" for r in rules)
     checklist_ok = (review["architecture"] >= 4 and review["strategy_fit"] >= 4 and review["controllability"] >= 4
                     and review["maintainability"] >= 3 and review["compliance"] == "通过" and person_days <= 10)
-    if malware["verdict"] == "fail":
+    if f.get("gates"):
+        decision = "不推荐（硬性门槛：" + "；".join(f["gates"]) + "）"
+        recommend = False
+    elif malware["verdict"] == "fail":
         decision = "不推荐（有确凿的恶意迹象）"
     elif recommend and no_fail and checklist_ok and malware["verdict"] == "clean":
         decision = "推荐"

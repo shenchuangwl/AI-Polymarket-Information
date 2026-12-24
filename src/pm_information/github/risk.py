@@ -45,7 +45,11 @@ def parse_dependencies(manifests: Mapping[str, str]) -> list[dict]:
                 data = json.loads(text)
                 for section in ("dependencies", "devDependencies", "optionalDependencies"):
                     for name, spec in (data.get(section) or {}).items():
-                        add("npm", name, str(spec), path)
+                        spec = str(spec)
+                        if spec.startswith("npm:"):         # 别名：真正安装的是 npm:<包名>@<版本>
+                            real, _, version = spec[4:].rpartition("@")
+                            name, spec = (real, version) if real else (spec[4:], "")
+                        add("npm", name, spec, path)
             elif base.startswith("requirements") and base.endswith(".txt"):
                 for line in text.splitlines():
                     line = line.split("#")[0].strip()
@@ -67,8 +71,10 @@ def parse_dependencies(manifests: Mapping[str, str]) -> list[dict]:
             elif base == "Cargo.toml":
                 data = tomllib.loads(text)
                 for name, spec in (data.get("dependencies") or {}).items():
-                    add("crates.io", name, spec if isinstance(spec, str) else str((spec or {}).get("version", "")),
-                        path)
+                    spec = spec if isinstance(spec, str) else str((spec or {}).get("version", ""))
+                    add("crates.io", name, spec, path)
+                    if not spec.strip().startswith("="):    # Cargo 里不带 “=” 的版本号是 ^ 范围，不算锁定
+                        deps[-1]["pinned"] = False
             elif base == "go.mod":
                 for m in re.finditer(r"^\s*(?:require\s+)?([\w./-]+\.[\w./-]+)\s+v(\d[^\s]*)", text, re.M):
                     add("Go", m.group(1), m.group(2), path)
@@ -85,13 +91,83 @@ def parse_dependencies(manifests: Mapping[str, str]) -> list[dict]:
 
 # ---------------------------------------------------------------- OSV
 
-def osv_query(http: Http, deps: list[dict], endpoint: str, max_packages: int = 60) -> dict:
-    """返回 {"malicious": [{name, ecosystem, ids}], "vulns": [{name, ecosystem, version, pinned, ids}], "checked": n}。
+def _vtuple(version: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", version.split("-")[0].split("+")[0])[:4])
 
-    每个依赖查两次：只按包名查（找 MAL- 开头的恶意包记录）；带版本号再查一次（找该版本的已知漏洞）。
+
+def _in_range(version: str, rng: tuple[str, str | None, bool]) -> bool:
+    lo, hi, inclusive = rng
+    v = _vtuple(version)
+    if not v or v < _vtuple(lo):
+        return False
+    if hi is None:
+        return True
+    return v <= _vtuple(hi) if inclusive else v < _vtuple(hi)
+
+
+def _may_resolve_to(dep: dict, bad_versions: list[str], bad_ranges: list[tuple] | None = None) -> list[str]:
+    """声明的版本（或版本范围）可能装到哪些被植入恶意代码的版本。
+
+    锁定版本：只有它本身在受影响的版本或区间里才算。没有锁定：按 ^ 范围近似——同一主版本、且不低于下限的受影响版本
+    都可能被装到。"""
+    bad_ranges = bad_ranges or []
+    label = lambda r: f"{r[0]}–{r[1] or '最新'}"              # noqa: E731
+    if dep["pinned"]:
+        hits = [v for v in bad_versions if v == dep["version"]]
+        return hits + [label(r) for r in bad_ranges if _in_range(dep["version"], r)]
+    if not dep["version"]:
+        return list(bad_versions) + [label(r) for r in bad_ranges]
+    base = _vtuple(dep["version"])
+    out = []
+    for v in bad_versions:
+        t = _vtuple(v)
+        if t and base and t[0] == base[0] and t >= base:
+            out.append(v)
+    for r in bad_ranges:
+        hi = _vtuple(r[1]) if r[1] else None
+        same_major = (hi or _vtuple(r[0]))[0] == base[0] if base else True
+        if same_major and (hi is None or base < hi or (r[2] and base == hi)):
+            out.append(label(r))
+    return out
+
+
+def _mal_detail(http: Http, vuln_id: str, name: str, endpoint: str) -> tuple[bool, list[str], list[tuple]]:
+    """恶意包记录的范围：(是否整个包都是恶意的, 受影响的具体版本, 受影响的版本区间)。"""
+    resp = http.get(endpoint.rstrip("/") + f"/vulns/{vuln_id}")
+    if resp.status_code != 200:
+        return True, [], []                               # 查不到详情时按最坏情况处理
+    whole, versions, ranges = False, [], []
+    for a in resp.json().get("affected") or []:
+        if ((a.get("package") or {}).get("name") or "").lower() != name.lower():
+            continue
+        versions += a.get("versions") or []
+        for r in a.get("ranges") or []:
+            lo = None
+            for e in r.get("events") or []:
+                if "introduced" in e:
+                    lo = e["introduced"]
+                elif lo is not None and ("fixed" in e or "last_affected" in e):
+                    if lo != "0" or True:
+                        ranges.append((lo, e.get("fixed") or e.get("last_affected"), "last_affected" in e))
+                    lo = None
+            if lo == "0":
+                whole = True                               # 从 0 开始、没有修复版本：整个包都是恶意的
+            elif lo is not None:
+                ranges.append((lo, None, False))
+    if not versions and not ranges and not whole:
+        whole = True
+    return whole, sorted(set(versions)), ranges
+
+
+def osv_query(http: Http, deps: list[dict], endpoint: str, max_packages: int = 60) -> dict:
+    """查询 OSV。返回：
+    malicious   确凿：整个包是恶意包，或声明的版本正是被植入恶意代码的版本
+    compromised 正常的包有个别版本被植入过恶意代码：may_resolve 不为空表示版本范围可能装到它（疑似），为空只作提示
+    vulns       带版本号查到的已知漏洞
+    每个依赖查两次：只按包名查（找 MAL- 开头的记录）；带版本号再查一次。
     """
     deps = deps[:max_packages]
-    out = {"malicious": [], "vulns": [], "checked": len(deps), "error": None}
+    out = {"malicious": [], "compromised": [], "vulns": [], "checked": len(deps), "error": None}
     if not deps:
         return out
     queries = [{"package": {"name": d["name"], "ecosystem": d["ecosystem"]}} for d in deps]
@@ -103,15 +179,36 @@ def osv_query(http: Http, deps: list[dict], endpoint: str, max_packages: int = 6
         out["error"] = f"OSV 返回 HTTP {resp.status_code}"
         return out
     results = resp.json().get("results") or []
-    for d, res in zip(deps, results[:len(deps)]):
-        mal = sorted({v["id"] for v in (res or {}).get("vulns") or [] if v.get("id", "").startswith("MAL-")})
-        if mal:
-            out["malicious"].append({"name": d["name"], "ecosystem": d["ecosystem"], "ids": mal})
+    at_version: dict[tuple, set] = {}
     for d, res in zip(versioned, results[len(deps):]):
-        ids = sorted({v["id"] for v in (res or {}).get("vulns") or [] if not v.get("id", "").startswith("MAL-")})
+        all_ids = {v["id"] for v in (res or {}).get("vulns") or [] if v.get("id")}
+        at_version[(d["ecosystem"], d["name"])] = {i for i in all_ids if i.startswith("MAL-")}
+        ids = sorted(i for i in all_ids if not i.startswith("MAL-"))
         if ids:
             out["vulns"].append({"name": d["name"], "ecosystem": d["ecosystem"], "version": d["version"],
                                  "pinned": d["pinned"], "ids": ids})
+    for d, res in zip(deps, results[:len(deps)]):
+        mal = sorted({v["id"] for v in (res or {}).get("vulns") or [] if v.get("id", "").startswith("MAL-")})
+        if not mal:
+            continue
+        hit = {"name": d["name"], "ecosystem": d["ecosystem"], "ids": mal, "version": d["version"],
+               "pinned": d["pinned"]}
+        if at_version.get((d["ecosystem"], d["name"])) and d["pinned"]:
+            out["malicious"].append(hit)                   # 锁定的版本本身就在恶意记录里
+            continue
+        whole, bad_versions, bad_ranges = False, [], []
+        for vid in mal[:3]:
+            w, versions, ranges = _mal_detail(http, vid, d["name"], endpoint)
+            whole = whole or w
+            bad_versions += versions
+            bad_ranges += ranges
+        bad_versions = sorted(set(bad_versions))
+        may = _may_resolve_to(d, bad_versions, bad_ranges)
+        if whole or (d["pinned"] and may):
+            out["malicious"].append(hit)                   # 整个包是恶意的，或锁定的版本正好受影响
+        else:
+            shown = bad_versions[:10] + [f"{lo}–{hi or '最新'}" for lo, hi, _ in bad_ranges[:5]]
+            out["compromised"].append({**hit, "bad_versions": shown, "may_resolve": may[:5]})
     return out
 
 
@@ -186,8 +283,18 @@ def malware_scan(rec: Mapping, deps: list[dict], osv: Mapping, cfg: Mapping, lin
 
     for hit in osv.get("malicious") or []:
         add("恶意依赖包", "confirmed", f"{hit['ecosystem']} 包 {hit['name']} 在 OSV 有恶意包记录：{', '.join(hit['ids'][:3])}")
+    for hit in osv.get("compromised") or []:
+        bad = "、".join(hit["bad_versions"][:5])
+        if hit["may_resolve"]:
+            add("依赖的个别版本被植入过恶意代码", "suspected",
+                f"{hit['name']} 的版本 {bad} 有恶意记录（{hit['ids'][0]}）；这里声明的是 {hit['version'] or '任意版本'}"
+                f"（没有锁定），可能装到 {'、'.join(hit['may_resolve'])}")
+        else:
+            add("依赖的个别版本被植入过恶意代码", "info",
+                f"{hit['name']} 的版本 {bad} 有恶意记录（{hit['ids'][0]}）；这里声明的 {hit['version']} 不在其中，安装时要锁定版本")
     benign = [re.compile(p, re.I) for p in m.get("benign_hook_patterns") or []]
     dangerous = [re.compile(p, re.I) for p in m.get("dangerous_hook_patterns") or []]
+    inline = [re.compile(p, re.I) for p in m.get("inline_hook_patterns") or []]
     for path, text in (rec.get("manifests") or {}).items():
         if not path.endswith("package.json") or not text:
             continue
@@ -203,11 +310,14 @@ def malware_scan(rec: Mapping, deps: list[dict], osv: Mapping, cfg: Mapping, lin
             if any(rx.search(cmd) for rx in benign):
                 add("安装钩子", "info", f"{hook}: {cmd[:80]}（常见的构建步骤）", path, line)
             elif any(rx.search(cmd) for rx in dangerous):
-                add("安装钩子", "confirmed", f"{hook} 在安装时下载或执行外部内容：{cmd[:80]}", path, line)
+                add("安装钩子", "confirmed", f"{hook} 在安装时下载并执行外部内容：{cmd[:160]}", path, line)
+            elif any(rx.search(cmd) for rx in inline):
+                add("安装钩子", "suspected", f"{hook} 在安装时执行内联代码，需要读一遍：{cmd[:160]}", path, line)
             else:
-                add("安装钩子", "info" if hook == "prepare" else "suspected", f"{hook}: {cmd[:80]}", path, line)
-    popular = [p.lower() for p in m.get("popular_packages") or []]
+                add("安装钩子", "info" if hook == "prepare" else "suspected", f"{hook}: {cmd[:160]}", path, line)
+    table = m.get("popular_packages") or {}
     for d in deps:
+        popular = [p.lower() for p in table.get(d["ecosystem"]) or []]   # 只和同一生态的常用包比
         name = d["name"].lower()
         if name in popular or len(name) < 4:
             continue
@@ -218,7 +328,7 @@ def malware_scan(rec: Mapping, deps: list[dict], osv: Mapping, cfg: Mapping, lin
                 break
     sens = [re.compile(p) for p in m.get("sensitive_path_patterns") or []]
     exfil = [re.compile(p, re.I) for p in m.get("exfil_patterns") or []]
-    hard = re.compile(r"\.ssh\b|id_rsa|authorized_keys|wallet\.dat|keystore|Local Storage/leveldb|\.aws/credentials|"
+    hard = re.compile(r"\.ssh\b|id_rsa|authorized_keys|wallet\.dat\b|\bkeystore\b|Local Storage/leveldb|\.aws/credentials|"
                       r"\.bash_history")
     for path, text in (rec.get("source_files") or {}).items():
         sens_hit = next((mm for rx in sens for mm in [rx.search(text)] if mm), None)

@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""复现验证：按新标准（检索词 “polymarket crypto 5min”，5 分钟涨跌市场）把主要流程在真实接口上跑一遍。
+
+用法（在仓库目录、已安装本项目的环境里运行）：
+  python scripts/verify_newstd.py                 # 全部步骤；GitHub 步骤需要环境变量 GITHUB_TOKEN
+  python scripts/verify_newstd.py --quick         # GitHub 只采集前 40 个候选（几分钟内跑完）
+  python scripts/verify_newstd.py --skip-github   # 不做 GitHub 步骤
+
+步骤与判定：
+  1 doctor            必需的接口可用
+  2 x-search          无令牌时给出清楚的提示（退出码 2）；用链接清单检索两个关键词，至少命中 1 条，每条链接都有明确状态
+  3 x-batch           把清单里的帖子保存到本地资料库
+  4 html-notion       用 HTML 适配器解析自带的样例网页，--dry-run 生成 Notion 请求并通过限制检查
+  5 evidence          生成证据包，引用检查能通过，也能发现写错的数字
+  6 routes-wallets    路线归类和钱包清单能生成
+  7 malware           真实查询 OSV：ts-big-number、npm-doc-builder 命中恶意包记录
+  8 github            检索（--timeframe 5m）、采集、评估、出报告，F-01、F-02、G-01 … G-05 齐全
+
+结果写到 <输出目录>/verify_newstd_summary.json（只有计数和状态，不含帖子正文）。全部必做步骤通过时退出码为 0。
+链接清单默认用 examples/newstd_x_links_5min.txt（只有公开帖子的链接）；可以用 --links 换成自己的清单。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+QUERIES = ["polymarket crypto 5min", "polymarket btc 5min"]
+SAMPLE_URL = "https://x.com/sample_user/status/1900000000000000001"
+SAMPLE_PAGE = ROOT / "tests" / "fixtures" / "sample_article.mhtml"
+REPORTS = ["F-01_project_scores.csv", "F-02_tech_stack.md", "G-01_match_scores.csv", "G-02_rule_results.csv",
+           "G-03_review.md", "G-04_recommendation.md", "G-05_risks.md"]
+
+
+def run(out: Path, *args: str, env: dict | None = None) -> tuple[int, str]:
+    cmd = [sys.executable, "-m", "pm_information", "--out-dir", str(out), *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env or os.environ.copy(), cwd=ROOT)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def rows(path: Path) -> list[dict]:
+    with open(path, encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="按新标准复现验证（5 分钟）")
+    ap.add_argument("--out-dir", default="out/verify_newstd", help="输出目录")
+    ap.add_argument("--links", default=str(ROOT / "examples" / "newstd_x_links_5min.txt"), help="X 帖子链接清单")
+    ap.add_argument("--quick", action="store_true", help="GitHub 只采集前 40 个候选")
+    ap.add_argument("--skip-github", action="store_true", help="不做 GitHub 步骤")
+    args = ap.parse_args()
+    out = Path(args.out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    steps: list[dict] = []
+    summary: dict = {"standard": {"x_queries": QUERIES, "timeframe": "5m", "market_period_seconds": 300},
+                     "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "steps": steps}
+
+    def step(name: str, ok: bool | None, detail: dict) -> None:
+        status = "passed" if ok else "skipped" if ok is None else "failed"
+        steps.append({"step": name, "status": status, **detail})
+        print(f"[{status:^7}] {name}: " + json.dumps(detail, ensure_ascii=False), flush=True)
+
+    code, text = run(out, "--version")
+    summary["version"] = text.strip()
+
+    # 1 doctor
+    code, text = run(out, "doctor")
+    step("doctor", code == 0, {"exit_code": code})
+
+    # 2 x-search
+    no_token_env = {k: v for k, v in os.environ.items() if k != "X_BEARER_TOKEN"}
+    code_nt, text_nt = run(out, "x", "search", *sum((["--query", q] for q in QUERIES), []), env=no_token_env)
+    hint_ok = code_nt == 2 and "--links" in text_nt
+    code, text = run(out, "x", "search", *sum((["--query", q] for q in QUERIES), []), "--links", args.links,
+                     env=no_token_env)
+    result = out / "x" / "search_results.csv"
+    found = rows(result) if result.is_file() else []
+    checked = rows(out / "x" / "search_results_links_checked.csv") if found else []
+    by_query = {q: len({r["post_id"] for r in found if r["query"] == q}) for q in QUERIES}
+    statuses: dict[str, int] = {}
+    for r in checked:
+        statuses[r["status"]] = statuses.get(r["status"], 0) + 1
+    matched = len({r["post_id"] for r in found if r["matched"] == "yes"})
+    step("x-search", hint_ok and code == 0 and matched >= 1 and all(r["status"] for r in checked),
+         {"no_token_exit_code": code_nt, "official_api_search": "未验证（没有令牌）", "links": len(checked),
+          "link_statuses": statuses, "matched_posts": matched, "matched_by_query": by_query})
+
+    # 3 x-batch
+    code, text = run(out, "x", "batch", args.links)
+    manifest = out / "store" / "manifest.json"
+    saved = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+    step("x-batch", code == 0 and any(v["status"] == "ok" for v in saved.values()),
+         {"exit_code": code, "saved_ok": sum(1 for v in saved.values() if v["status"] == "ok")})
+
+    # 4 html-notion
+    code, text = run(out, "x", "save", SAMPLE_URL, "--html", str(SAMPLE_PAGE))
+    code2, text2 = run(out, "x", "save", SAMPLE_URL, "--html", str(SAMPLE_PAGE), "--to", "notion", "--dry-run")
+    plan = json.loads(text2[text2.index("{"):text2.rindex("}") + 1]) if code2 == 0 and "{" in text2 else {}
+    kinds = [c["type"] for r in plan.get("requests", []) for c in r["json"]["children"]]
+    step("html-notion", code == 0 and code2 == 0 and plan.get("problems") == [] and kinds[:3] == ["paragraph", "embed", "divider"],
+         {"completeness_full": "完整度：full" in text, "requests": len(plan.get("requests", [])), "blocks": len(kinds),
+          "first_blocks": kinds[:3], "problems": plan.get("problems")})
+
+    # 5 evidence
+    code, text = run(out, "evidence", "build")
+    ev_path = out / "evidence" / "evidence.jsonl"
+    items = [json.loads(line) for line in ev_path.read_text(encoding="utf-8").splitlines()] if ev_path.is_file() else []
+    cite = next((i for i in items if i["doc_id"] == "1900000000000000001" and "0.99" in i["snippet"]), None)
+    good, bad = out / "check_ok.md", out / "check_bad.md"
+    ok_code = bad_code = -1
+    if cite:
+        good.write_text(f"# 检查样例\n\n- 样例长文写道两侧平均成本合计低于 0.99 [{cite['id']}]\n", encoding="utf-8")
+        bad.write_text(f"# 检查样例\n\n- 样例长文写道两侧平均成本合计低于 0.97 [{cite['id']}]\n", encoding="utf-8")
+        ok_code, _ = run(out, "evidence", "check", str(good))
+        bad_code, _ = run(out, "evidence", "check", str(bad))
+    step("evidence", code == 0 and ok_code == 0 and bad_code == 4,
+         {"items": len(items), "documents": len({i["doc_id"] for i in items}), "check_correct_doc_exit": ok_code,
+          "check_wrong_number_exit": bad_code})
+
+    # 6 routes-wallets
+    code, _ = run(out, "routes")
+    code2, _ = run(out, "wallets", "export")
+    routes = json.loads((out / "routes" / "routes.json").read_text(encoding="utf-8")) if code == 0 else []
+    wallets = rows(out / "wallets" / "wallet_mentions.csv") if code2 == 0 else []
+    primary: dict[str, int] = {}
+    for r in routes:
+        primary[r["primary"]] = primary.get(r["primary"], 0) + 1
+    step("routes-wallets", code == 0 and code2 == 0 and len(routes) > 0,
+         {"documents": len(routes), "primary_routes": primary, "wallets": len({w["wallet"] for w in wallets})})
+
+    # 7 malware（真实查询 OSV）
+    probe = ("import json,sys\nfrom pm_information import config\nfrom pm_information.github import risk\n"
+             "from pm_information.http import Http\ncfg=config.load_config()\nhttp=Http()\n"
+             "print(json.dumps({n: risk.osv_package(http, n, 'npm', cfg['osv']['endpoint']) "
+             "for n in ('ts-big-number','npm-doc-builder')}))")
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=ROOT)
+    osv = json.loads(proc.stdout) if proc.returncode == 0 else {}
+    step("malware", bool(osv) and all(any(i.startswith("MAL-") for i in ids) for ids in osv.values()), {"osv": osv})
+
+    # 8 github
+    if args.skip_github:
+        step("github", None, {"reason": "用 --skip-github 跳过"})
+    elif not os.environ.get("GITHUB_TOKEN"):
+        step("github", None, {"reason": "没有 GITHUB_TOKEN：不带令牌每小时只有 60 次请求，不够跑完。设置后重新运行"})
+    else:
+        codes = {}
+        codes["search"], _ = run(out, "github", "search", "--timeframe", "5m")
+        codes["collect"], _ = run(out, "github", "collect", *(["--limit", "40"] if args.quick else []))
+        codes["evaluate"], _ = run(out, "github", "evaluate", "--timeframe", "5m")
+        codes["report"], _ = run(out, "github", "report")
+        gh = out / "github"
+        present = [name for name in REPORTS if (gh / name).is_file()]
+        s = json.loads((gh / "summary.json").read_text(encoding="utf-8")) if (gh / "summary.json").is_file() else {}
+        cand = json.loads((gh / "candidates.json").read_text(encoding="utf-8")) if (gh / "candidates.json").is_file() else {}
+        step("github", all(c == 0 for c in codes.values()) and len(present) == len(REPORTS),
+             {"exit_codes": codes, "mode": "quick" if args.quick else "full", "queries": len(cand.get("queries", [])),
+              "candidates_found": len(cand.get("candidates", [])), "evaluated": s.get("candidates"),
+              "by_status": s.get("by_status"), "full_records": s.get("full_records"), "f_complete": s.get("f_complete"),
+              "f_not_eliminated": s.get("f_not_eliminated"), "grades": s.get("grades"),
+              "key_strategy": s.get("key_strategy"), "key_data": s.get("key_data"), "malware": s.get("malware"),
+              "reports": present})
+
+    summary["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    failed = [s["step"] for s in steps if s["status"] == "failed"]
+    skipped = [s["step"] for s in steps if s["status"] == "skipped"]
+    summary["result"] = "failed" if failed else "passed_with_skips" if skipped else "passed"
+    target = out / "verify_newstd_summary.json"
+    target.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"结果：{summary['result']}；未通过 {failed or '无'}；跳过 {skipped or '无'}。摘要：{target}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

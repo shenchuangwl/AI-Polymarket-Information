@@ -1,0 +1,27 @@
+# 新标准验证用的 X 帖子链接清单（只有公开帖子的链接，不含正文）
+# 来源：2026-12-24 用通用搜索引擎检索 “polymarket crypto 5min” 和 “polymarket btc 5min”，限定 x.com 域名得到的结果；
+#       最后 10 条来自补充检索 “polymarket 5min BTC up down bot strategy arbitrage”。
+# 用法：pm-info x search --query "polymarket crypto 5min" --query "polymarket btc 5min" --links examples/newstd_x_links_5min.txt
+https://x.com/Polymarket/status/2022343906168623112
+https://x.com/CoinMarketCap/status/2022091644393210224
+https://x.com/Polymarket/status/2115178847905984734
+https://x.com/unusual_whales/status/2115181512111047014
+https://x.com/StockMKTNewz/status/2115185842943918379
+https://x.com/chainlink/status/2022345075871580198
+https://x.com/chainlink/status/2065497540129104213
+https://x.com/Kunallegendd/status/2054191944944038084
+https://x.com/alicharts/status/2076002469914587220
+https://x.com/Dune/status/2033609399936434632
+https://x.com/wiseadvicesumit/status/2022699274711277687
+https://x.com/Kunallegendd/status/2022526521726972296
+https://x.com/CryptoPatel/status/2022241838082470157
+https://x.com/sopersone/status/2082176741960015910
+https://x.com/RetroValix/article/2080699000919843157
+https://x.com/RetroValix/status/2088025556428501021
+https://x.com/_dominatos/status/2024871493809680410
+https://x.com/xmayeth/status/2011460579500659030
+https://x.com/0xPhilanthrop/status/2037846757447458964
+https://x.com/recogard/status/2023158959666840012
+https://x.com/0xDPool/status/2023728978561765574
+https://x.com/Shelpid_WI3M/status/2023038478041116886
+https://x.com/w1nklerr/status/2026365763934622179

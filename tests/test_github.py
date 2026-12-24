@@ -281,7 +281,7 @@ def test_readme_only_coverage_can_reach_91_but_rule_r02_stays_conditional():
     assert r02["result"] == "conditional" and "只有 README" in r02["detail"]
 
 
-def osv_server(malicious=(), vulnerable=()):
+def osv_server(malicious=(), vulnerable=(), details=None):
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("/querybatch"):
             results = []
@@ -296,6 +296,10 @@ def osv_server(malicious=(), vulnerable=()):
             return httpx.Response(200, json={"results": results})
         if req.url.path.endswith("/vulns/GHSA-test-high"):
             return httpx.Response(200, json={"database_specific": {"severity": "HIGH"}})
+        if req.url.path.endswith("/vulns/MAL-2026-0001"):
+            return httpx.Response(200, json={"affected": details or [
+                {"package": {"name": n}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]}
+                for n in malicious]})
         return httpx.Response(404)
     return handler
 
@@ -314,6 +318,7 @@ def test_dependency_parsing_across_ecosystems():
     assert by[("PyPI", "py-clob-client")]["pinned"] and by[("PyPI", "loguru")]["version"] is None
     assert by[("PyPI", "pandas")]["version"] == "2.2.0" and by[("PyPI", "httpx")]["version"] == "0.27"
     assert by[("crates.io", "serde")]["version"] == "1.0.200" and ("Go", "github.com/ethereum/go-ethereum") in by
+    assert not by[("crates.io", "serde")]["pinned"] and not by[("crates.io", "tokio")]["pinned"]   # Cargo 默认是 ^ 范围
 
 
 def test_osv_finds_malicious_packages_and_high_vulnerabilities(make_http):
@@ -359,6 +364,33 @@ def test_normal_sample_is_not_flagged(make_http):
     scan = risk.malware_scan(rec, deps, osv, CFG, evaluate.repo_link)
     assert scan["verdict"] == "clean"                                         # 没有确凿或疑似迹象
     assert {f["level"] for f in scan["findings"]} == {"info"}                 # 私钥配置和 husky 只作提示
+
+
+def test_compromised_release_of_a_legitimate_package_is_not_treated_as_a_malicious_package(make_http):
+    """正常的包有个别版本被植入过恶意代码：锁定在别的版本只作提示；版本范围可能装到它才算疑似；锁定在它上面是确凿。"""
+    details = [{"package": {"name": "axios"}, "versions": ["0.30.4", "1.14.1"]}]
+
+    def scan(spec, hit_at_version=False):
+        deps = risk.parse_dependencies({"package.json": json.dumps({"dependencies": {"axios": spec}})})
+        base = osv_server(malicious={"axios"}, details=details)
+
+        def handler(req):
+            if req.url.path.endswith("/querybatch") and not hit_at_version:
+                queries = json.loads(req.content)["queries"]
+                return httpx.Response(200, json={"results": [{"vulns": [{"id": "MAL-2026-0001"}]} if "version" not in q
+                                                             else {} for q in queries]})
+            return base(req)
+        osv = risk.osv_query(make_http(handler), deps, "https://api.osv.dev/v1")
+        return osv, risk.malware_scan(record(manifests={}), deps, osv, CFG, evaluate.repo_link)
+
+    osv, res = scan("1.7.2")
+    assert osv["malicious"] == [] and osv["compromised"][0]["bad_versions"] == ["0.30.4", "1.14.1"]
+    assert res["verdict"] == "clean" and res["findings"][0]["level"] == "info"
+    osv, res = scan("^1.7.2")
+    assert osv["compromised"][0]["may_resolve"] == ["1.14.1"] and res["verdict"] == "review"
+    assert scan("^1.15.0")[1]["verdict"] == "clean"                            # 下限已经高于被植入的版本
+    osv, res = scan("1.14.1", hit_at_version=True)
+    assert [m["name"] for m in osv["malicious"]] == ["axios"] and res["verdict"] == "fail"
 
 
 def test_risk_levels():
@@ -426,6 +458,26 @@ def test_stage_g_and_reports(make_http, tmp_path):
     assert s["candidates"] == 5 and s["by_status"] == {"archived": 1, "not_found": 1, "ok": 3} and s["f_complete"] == 4
 
 
+def test_key_projects_must_be_on_topic_before_ranking_by_score():
+    """F 总分高但与所选周期的涨跌市场无关的通用项目，不能挤掉真正相关的项目。"""
+    generic = record(requested="big/generic", full_name="big/generic", description="Trading toolkit with a Polymarket client",
+                     readme="# Toolkit\n\nUses py-clob-client.\n\n## Install\n" + "x " * 900,
+                     source_files={"lib/polymarket_client.py": "import py_clob_client\n"}, commits_90d=90, prs_merged_90d=20)
+    generic["tree"] = [{"path": "lib/polymarket_client.py", "size": 10, "sha": "s"}, {"path": "tests/test_x.py", "size": 1, "sha": "s"}]
+    on_topic = record(requested="small/five", full_name="small/five", commits_90d=2, contributors=1, prs_merged_90d=0,
+                      ci_files={}, config_templates={}, pushed_at="2026-08-01T00:00:00Z")
+    records = [generic, on_topic]
+    f_all = {r["requested"]: evaluate.stage_f(r, REQS, CFG, NOW) for r in records}
+    assert f_all["big/generic"]["total"] > f_all["small/five"]["total"] and not f_all["big/generic"]["eliminated"]
+    one = {**CFG, "github": {**CFG["github"], "key_strategy": 1}}
+    sel = evaluate.select_key(records, f_all, one, "5m")
+    assert sel["strategy"] == ["small/five"] and sel["filler"] == [] and sel["on_topic"] == 1
+    two = {**CFG, "github": {**CFG["github"], "key_strategy": 2}}
+    sel = evaluate.select_key(records, f_all, two, "5m")
+    assert sel["strategy"] == ["small/five", "big/generic"] and sel["filler"] == ["big/generic"]   # 不够时补足，并标出来
+    assert evaluate.select_key(records, f_all, one, "15m")["strategy"] == ["big/generic"]          # 换个周期，谁都不相关，只能补足
+
+
 def test_low_distinction_and_manual_review():
     a = {"full_name": "a/a", "category": "strategy", "match": {"match_score": 80.0}}
     b = {"full_name": "b/b", "category": "strategy", "match": {"match_score": 81.5}}
@@ -439,3 +491,72 @@ def test_low_distinction_and_manual_review():
     reviewed = evaluate.stage_g(rec, f, REQS, CFG, ROUTES, osv, [], "5m",
                                 {"malware_verdict": "clean", "reason": "读过脚本，只是打补丁"}, NOW)
     assert reviewed["malware"]["verdict"] == "clean" and reviewed["malware"]["auto_verdict"] == "review"
+
+
+def test_compromised_version_range_and_aliases(make_http):
+    """恶意记录给的是版本区间（introduced / fixed）时：区间之外的只作提示，范围可能落进去的算疑似，锁定在里面的算确凿。"""
+    details = [{"package": {"name": "@solana/web3.js"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "1.95.6"}, {"fixed": "1.95.8"}]}]}]
+
+    def verdict(spec):
+        manifests = {"package.json": json.dumps({"dependencies": {"@solana/web3.js": spec, "typescript6": "npm:typescript@6.0.3"}})}
+        deps = risk.parse_dependencies(manifests)
+        assert [d["name"] for d in deps] == ["@solana/web3.js", "typescript"]           # 别名按真正安装的包名处理
+        base = osv_server(malicious={"@solana/web3.js"}, details=details)
+
+        def handler(req):
+            if req.url.path.endswith("/querybatch"):
+                queries = json.loads(req.content)["queries"]
+                return httpx.Response(200, json={"results": [
+                    {"vulns": [{"id": "MAL-2026-0001"}]} if q["package"]["name"] == "@solana/web3.js" and "version" not in q
+                    else {} for q in queries]})
+            return base(req)
+        osv = risk.osv_query(make_http(handler), deps, "https://api.osv.dev/v1")
+        return osv, risk.malware_scan(record(manifests=manifests), deps, osv, CFG, evaluate.repo_link)["verdict"]
+
+    osv, v = verdict("^1.98.4")
+    assert v == "clean" and osv["compromised"][0]["bad_versions"] == ["1.95.6–1.95.8"] and osv["compromised"][0]["may_resolve"] == []
+    assert verdict("^1.95.0")[1] == "review"
+    assert verdict("1.95.7")[1] == "fail" and verdict("1.95.8")[1] == "clean"
+
+
+def test_inline_install_hook_needs_review_but_is_not_condemned():
+    rec = record(manifests={"package.json": json.dumps({"scripts": {"postinstall": "node -e \"console.log('cached')\""}})})
+    scan = risk.malware_scan(rec, [], {"malicious": [], "vulns": []}, CFG, evaluate.repo_link)
+    assert scan["verdict"] == "review" and scan["findings"][0]["level"] == "suspected"
+
+
+def test_timeframe_relevance_ignores_generic_candle_intervals():
+    generic = record(description="Exchange library", readme="Fetch OHLCV with timeframe='5m' or 15m candles.",
+                     source_files={"examples/ohlcv-convert-5m-to-15m.py": "tf = '5m'\n"}, manifests={}, config_templates={})
+    generic["tree"] = [{"path": "examples/ohlcv-convert-5m-to-15m.py", "size": 10, "sha": "s"}]
+    assert evaluate.timeframe_relevance(generic, "5m")["value"] == 0.0
+    assert evaluate.timeframe_relevance(record(), "5m")["value"] == 1.0            # 代码和测试里都有 btc-updown-5m
+    assert evaluate.timeframe_relevance(record(), "15m")["timeframe"]["level"] == "none"
+
+
+def test_focus_repositories_are_evaluated_even_when_gated(make_http, tmp_path):
+    """用户点名的仓库不论排名和门槛都做深评；报告里写明门槛，结论是不推荐。"""
+    good = record()
+    stale = record(requested="Old/Name", full_name="new/name", renamed_from="Old/Name", pushed_at="2024-07-01T00:00:00Z",
+                   html_url="https://github.com/new/name")
+    gone = {"requested": "gone/repo", "full_name": "gone/repo", "status": "not_found", "level": "meta",
+            "category": "strategy", "sources": ["seed"]}
+    records = [good, stale, gone]
+    result = report.evaluate_all(records, REQS, CFG, ROUTES, None, timeframe="5m", now=NOW,
+                                 focus=["old/name", "gone/repo", "not/listed"])
+    assert result["key"]["strategy"] == ["good/bot", "Old/Name"] and result["focus_added"] == ["Old/Name"]
+    g = result["g"]["Old/Name"]
+    assert g["review"]["decision"].startswith("不推荐（硬性门槛：主分支超过 365 天没有更新") and not g["recommend"]
+    out = report.write_reports(tmp_path, records, result, CFG)
+    g03 = out["G-03"].read_text(encoding="utf-8")
+    assert "另按用户点名加入 1 个" in g03 and "gone/repo：已返回 404，无法评估" in g03 and "not/listed：不在候选清单里" in g03
+    assert (tmp_path / "github" / "projects" / "new__name.md").is_file()
+
+
+def test_attribute_access_is_not_mistaken_for_a_wallet_file():
+    rec = record(source_files={"gateway.py": "self._data_host = cfg.wallet.data_api_host\nstore = my_keystore_helper\n"},
+                 manifests={}, config_templates={}, readme="")
+    assert risk.malware_scan(rec, [], {"malicious": [], "vulns": []}, CFG, evaluate.repo_link)["verdict"] == "clean"
+    rec["source_files"]["steal.py"] = "data = open(home + '/wallet.dat').read()\n"
+    assert risk.malware_scan(rec, [], {"malicious": [], "vulns": []}, CFG, evaluate.repo_link)["verdict"] == "review"

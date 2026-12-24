@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from .model import Block, Document, Span
 
 
@@ -29,6 +31,8 @@ def _block(b: Block, out: list[str], counter: list[int]) -> None:
     text = spans_md(b.spans)
     if b.type != "numbered":
         counter[0] = 0
+    if b.type not in ("bulleted", "numbered") and out and re.match(r"^(?:- |\d+\. )", out[-1]):
+        out.append("")                                    # 列表结束后空一行，后面的内容才不会被并进列表项
     if b.type == "heading1":
         out += [f"# {text}", ""]
     elif b.type == "heading2":

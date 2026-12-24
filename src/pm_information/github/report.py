@@ -13,7 +13,7 @@ from ..http import Http
 from ..model import now_iso
 from ..store import write_atomic
 from . import risk as risk_mod
-from .evaluate import LEVEL_NAMES, low_distinction, repo_link, stage_f, stage_g, usability
+from .evaluate import LEVEL_NAMES, low_distinction, select_key, stage_f, stage_g, usability
 from .search import repo_name
 
 F01_FIELDS = ["rank", "full_name", "category", "status", "level", "eliminated", "gates", "total", "grade",
@@ -41,17 +41,16 @@ def _csv(rows: list[dict], fields: list[str]) -> str:
 
 def evaluate_all(records: list[dict], reqs: Mapping, cfg: Mapping, routes_rules: Mapping, http: Http | None,
                  *, timeframe: str = "all", manual: Mapping | None = None, now: datetime | None = None,
-                 progress=None) -> dict:
+                 progress=None, focus: list[str] | tuple[str, ...] = ()) -> dict:
     """阶段 F 初评全部候选；再对策略类前 N 个、数据类前 M 个按阶段 G 深评（会查询 OSV）。"""
     now = now or datetime.now(timezone.utc)
     gcfg = cfg.get("github") or {}
     say = progress or (lambda _m: None)
     f_all = {r["requested"]: stage_f(r, reqs, cfg, now) for r in records if r["status"] in ("ok", "archived")}
     by_name = {r["requested"]: r for r in records}
-    ranked = sorted((n for n, f in f_all.items() if f["complete"] and not f["eliminated"]),
-                    key=lambda n: (-f_all[n]["total"], n.lower()))
-    key = {"strategy": [n for n in ranked if by_name[n].get("category") != "data"][: int(gcfg.get("key_strategy", 10))],
-           "data": [n for n in ranked if by_name[n].get("category") == "data"][: int(gcfg.get("key_data", 5))]}
+    sel = select_key(records, f_all, cfg, timeframe, focus=focus)
+    ranked, filler, min_rel = sel["ranked"], sel["filler"], sel["min_relevance"]
+    key = {"strategy": sel["strategy"], "data": sel["data"]}
     endpoint = (cfg.get("osv") or {}).get("endpoint", "https://api.osv.dev/v1")
     max_pkgs = int((cfg.get("osv") or {}).get("max_packages", 60))
     g_all: dict[str, dict] = {}
@@ -68,7 +67,8 @@ def evaluate_all(records: list[dict], reqs: Mapping, cfg: Mapping, routes_rules:
         say(f"深评 {rec['full_name']}：匹配分 {g_all[name]['match']['match_score']}，"
             f"恶意代码检查 {g_all[name]['malware']['verdict']}")
     return {"evaluated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "timeframe": timeframe, "f": f_all, "g": g_all,
-            "key": key, "ranked": ranked,
+            "key": key, "ranked": ranked, "key_filler": filler, "key_min_relevance": min_rel,
+            "on_topic_strategy": sel["on_topic"], "focus": list(focus), "focus_added": sel["focus_added"],
             "low_distinction": low_distinction([g_all[n] for n in key["strategy"] + key["data"]])}
 
 
@@ -276,7 +276,32 @@ def write_reports(out_dir: str | Path, records: list[dict], result: Mapping, cfg
     out += ["## 候选概况", "",
             f"- 候选仓库 {len(records)} 个：" + "，".join(f"{STATUS_NAMES.get(k, k)} {v} 个" for k, v in sorted(counts.items())),
             f"- 有阶段 F 完整评分的 {len(scored)} 个；其中未被硬性门槛淘汰的 {len(result['ranked'])} 个",
-            f"- 重点项目：策略类 {len(key_s)} 个，数据获取类 {len(key_d)} 个", ""]
+            f"- 重点项目：策略类 {len(key_s)} 个，数据获取类 {len(key_d)} 个。策略类按阶段 F 总分取前列，前提是与 {label}涨跌市场的"
+            f"关联度不低于 {result.get('key_min_relevance', 0.5)}（满足前提的共 {result.get('on_topic_strategy', len(key_s))} 个）"
+            + (f"；有关联的不足，另按总分补入 {len(result['key_filler'])} 个：{'、'.join(result['key_filler'])}"
+               if result.get("key_filler") else "")
+            + (f"。另按用户点名加入 {len(result['focus_added'])} 个（不论排名和门槛）：{'、'.join(result['focus_added'])}"
+               if result.get("focus_added") else ""), ""]
+    missing_focus = [n for n in result.get("focus") or []
+                     if n.lower() not in {x.lower() for x in key_s + key_d}
+                     and n.lower() not in {(by_req[x].get("renamed_from") or "").lower() for x in key_s + key_d}
+                     and n.lower() not in {by_req[x]["full_name"].lower() for x in key_s + key_d}]
+    if missing_focus:
+        out += ["### 点名但无法深评的仓库", ""]
+        status_of = {}
+        for rec in records:
+            for nm in (rec["requested"], rec["full_name"], rec.get("renamed_from") or ""):
+                status_of[nm.lower()] = rec
+        for n in missing_focus:
+            rec = status_of.get(n.lower())
+            if rec is None:
+                out.append(f"- {n}：不在候选清单里")
+            elif rec["status"] in ("not_found", "blocked", "error"):
+                out.append(f"- {n}：{STATUS_NAMES.get(rec['status'], rec['status'])}，无法评估")
+            else:
+                gates = "；".join((f.get(rec["requested"]) or {}).get("gates") or []) or "没有完整记录"
+                out.append(f"- {n}：{STATUS_NAMES.get(rec['status'], rec['status'])}（{gates}）")
+        out.append("")
     if renamed:
         out += ["### 已改名或迁移", ""] + [f"- {r['renamed_from']} → {r['full_name']}" for r in renamed] + [""]
     gone = [r for r in records if r["status"] == "not_found"]
@@ -393,7 +418,7 @@ def write_reports(out_dir: str | Path, records: list[dict], result: Mapping, cfg
         out += ["本次没有通过硬性门槛的数据获取类项目。", ""]
     else:
         good_d = [n for n in key_d if g[n]["review"]["decision"] in ("推荐", "有条件推荐", "仅作参考")]
-        out += [f"通过硬性门槛并做了深评的数据获取类项目 {len(key_d)} 个，其中可以推荐或作参考的 {len(good_d)} 个"
+        out += [f"做了深评的数据获取类项目 {len(key_d)} 个（含点名加入的），其中可以推荐或作参考的 {len(good_d)} 个"
                 + ("（不足 3 个，如实列出）。" if len(good_d) < 3 else "。"), "",
                 "| 项目 | 覆盖范围（成交 / 元数据 / 链上） | 更新频率 | 订单簿或价格历史 | 存储 | 清洗与增量 | 许可证 | 结论 |",
                 "|---|---|---|---|---|---|---|---|"]

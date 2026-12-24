@@ -62,3 +62,4 @@ def test_markdown_keeps_order_and_marks_video():
     order = [md.index(x) for x in ("![图片 C1]", "## H", "- a", "1. n1", "2. n2", "see [site](https://example.org)",
                                    "[视频 9]", "> 引用帖 @q", "> quoted")]
     assert order == sorted(order) and "amplify_video_thumb" not in md and "**b**" in md
+    assert "2. n2\n\nsee [site]" in md                                           # 列表后面空一行

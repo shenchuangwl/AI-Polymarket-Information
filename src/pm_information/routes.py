@@ -23,27 +23,35 @@ def _snippet(text: str, start: int, end: int, width: int = 40) -> str:
 
 
 def score_text(text: str, rules: Mapping) -> list[RouteHit]:
-    """每条规则命中一次计一次权重（同一条规则多次命中不重复计分）。按得分从高到低返回全部路线。"""
+    """每条规则命中就计权重；同一条规则反复出现时略微加分（第 2、3 次各加一半，封顶 2 倍），
+    这样通篇讲某条路线的文档不会被顺带提到的其他路线盖过。按得分从高到低返回全部路线。"""
     hits: list[RouteHit] = []
     for route in rules.get("route") or []:
         hit = RouteHit(route["id"], route.get("name", ""), 0.0)
         for term in route.get("terms") or []:
-            m = re.search(term["pattern"], text, re.I)
-            if m:
+            found = list(re.finditer(term["pattern"], text, re.I))
+            if found:
+                m = found[0]
                 weight = float(term.get("weight", 1.0))
-                hit.score += weight
+                hit.score += weight * min(1.0 + 0.5 * (len(found) - 1), 2.0)
                 hit.basis.append({"label": term.get("label") or term["pattern"], "weight": weight,
-                                  "snippet": _snippet(text, m.start(), m.end())})
+                                  "count": len(found), "snippet": _snippet(text, m.start(), m.end())})
         hit.score = round(hit.score, 2)
         hits.append(hit)
     return sorted(hits, key=lambda h: (-h.score, h.route))
 
 
-def classify_text(text: str, rules: Mapping) -> dict:
+def classify_text(text: str, rules: Mapping, title: str = "") -> dict:
+    """title 里命中的规则再加两倍权重：标题点名了路线的文档，以标题为准。"""
     settings = rules.get("settings") or {}
     min_score = float(settings.get("min_score", 2.0))
     fallback = settings.get("fallback_id", "X")
     hits = score_text(text, rules)
+    if title:
+        bonus = {h.route: h.score for h in score_text(title, rules)}
+        for h in hits:
+            h.score = round(h.score + 2.0 * bonus.get(h.route, 0.0), 2)
+        hits.sort(key=lambda h: (-h.score, h.route))
     strategy = [h for h in hits if h.route != fallback and h.score >= min_score]
     other = next((h for h in hits if h.route == fallback), None)
     if strategy:
@@ -58,7 +66,7 @@ def classify_text(text: str, rules: Mapping) -> dict:
 def classify_docs(docs: Iterable[Document], rules: Mapping) -> list[dict]:
     rows = []
     for doc in docs:
-        result = classify_text(doc.plain_text(), rules)
+        result = classify_text(doc.plain_text(), rules, doc.title or "")
         rows.append({"doc_id": doc.doc_id, "title": doc.title or doc.plain_text()[:40].replace("\n", " "),
                      "url": doc.url or "", "author": doc.author_handle or doc.author_name or "",
                      "primary": result["primary"], "routes": result["routes"],
@@ -78,6 +86,6 @@ def to_markdown(rows: list[dict], rules: Mapping) -> str:
     for r in rows:
         out.append(f"### {r['title'][:60]}（{r['doc_id']}）")
         for b in r["basis"]:
-            out.append(f"- 路线 {b['route']}：{b['label']}（权重 {b['weight']}）— “{b['snippet']}”")
+            out.append(f"- 路线 {b['route']}：{b['label']}（权重 {b['weight']}，出现 {b.get('count', 1)} 次）— “{b['snippet']}”")
         out.append("")
     return "\n".join(out).rstrip() + "\n"

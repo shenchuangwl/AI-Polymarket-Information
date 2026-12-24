@@ -12,11 +12,15 @@ id = "A"
 name = "配对成本到期套利"
 description = "两边都买，使每套成本低于 1，持有到结算；交易次数少、复杂度低。"
 terms = [
+  { label = "点名路线 A", weight = 1.0, pattern = '路线 ?A(?![A-Za-z])|route[ _-]?a(?![a-z])' },
   { label = "配对成本 / pair cost", weight = 2.0, pattern = 'pair[ _-]?cost|配对成本|每套成本|成对成本' },
   { label = "两边合计低于 1", weight = 2.0, pattern = '(?:yes|up)\s*\+\s*(?:no|down)\s*(?:<|＜|小于|低于)|合计(?:低于|小于|不到)\s*(?:1|\$1)|sum\s*(?:<|below|under)\s*(?:1|\$1)|combined (?:cost|price) (?:below|under|less than)|less than \$?1(?:\.00)?\b' },
   { label = "两边都买 / 同时持有两边", weight = 1.0, pattern = 'buy(?:s|ing)? both (?:sides|outcomes)|both (?:yes and no|up and down)|两边都买|同时买入(?:两边|双边)|买入(?:yes|up)和(?:no|down)|双边买入' },
   { label = "持有到结算 / 到期", weight = 1.5, pattern = 'hold(?:s|ing)? (?:un)?til(?:l)? (?:resolution|expiry|settlement|the end)|until resolution|持有到(?:期|结算)|到期(?:结算|套利|兑付)|等待结算|锁定(?:价差|利润)' },
-  { label = "无风险 / 数学套利", weight = 1.0, pattern = 'risk[- ]?free|guaranteed profit|数学(?:漏洞|套利)|无风险|稳赚' },
+  { label = "无风险 / 数学套利", weight = 1.0, pattern = 'risk[- ]?free|guaranteed profit|数学(?:漏洞|套利)|无风险|稳赚|without risk|cannot lose' },
+  { label = "两边价格应合计 1 美元", weight = 2.0, pattern = '(?:yes|up)\s*\+\s*(?:no|down)[^。\n]{0,16}(?:等于|=|必须|应该)[^。\n]{0,10}1|加起来等于\s*1|guaranteed to be worth (?:1 dollar|\$1)|worth \$?1 (?:dollar )?at (?:resolution|expiry|settlement)|pay(?:s|ing)? only \d+(?:[-–.]\d+)? ?(?:cents|¢)|buying \$1 for \$0?\.\d+|用不到 ?1 ?美元买' },
+  { label = "合计成本 / 平均成本低于 1", weight = 1.5, pattern = 'combined cost|total average prices? (?:are |is )?under|average prices? (?:are |is )?under \$?0?\.\d+|合计成本|成本合计|总(?:平均)?成本(?:低于|小于|不超过)|平均成本(?:合计)?(?:低于|小于)' },
+  { label = "套利机器人 / 套利机会", weight = 1.0, pattern = 'arbitrage bot|intra[- ]?arbitrage|套利机会|套利机器人|套利策略' },
   { label = "分时低吸", weight = 1.0, pattern = '分时低吸|低吸|buy(?:s|ing)? the (?:cheap|dip)|cheaper side' },
 ]
 
@@ -25,11 +29,13 @@ id = "B"
 name = "配对成本加提前退出"
 description = "在配对成本的基础上，条件有利时提前卖出锁定利润，资金周转更快。"
 terms = [
+  { label = "点名路线 B", weight = 1.0, pattern = '路线 ?B(?![A-Za-z])|route[ _-]?b(?![a-z])' },
   { label = "提前退出 / 提前平仓", weight = 2.0, pattern = 'early exit|exit(?:s|ing)? early|clos(?:e|ed|ing) early|提前(?:退出|平仓|卖出|止盈|离场)|sell(?:s|ing)? before (?:resolution|expiry|the end)' },
   { label = "两腿 / 第二条腿对冲", weight = 2.0, pattern = 'leg ?[12]|two[- ]leg|second leg|第二(?:条)?腿|两腿|对冲腿|hedge leg' },
-  { label = "急跌后买入再对冲", weight = 1.5, pattern = 'dump|急跌|暴跌|砸盘|flash (?:crash|drop)|drops? fast' },
+  { label = "急跌后买入再对冲", weight = 1.5, pattern = 'dump|急跌|暴跌|砸盘|flash (?:crash|drop)|drops? fast|sharp (?:crash|drop|dip)|dip ?threshold|buy(?:s|ing)? the dip|on a dip' },
   { label = "止盈 / 止损 / 仓位再平衡", weight = 1.0, pattern = 'take[- ]profit|stop[- ]loss|止盈|止损|rebalanc' },
-  { label = "剥头皮 / 微利高频", weight = 1.5, pattern = 'scalp|剥头皮|micro[- ]?scalping|高频(?:进出|交易)' },
+  { label = "剥头皮 / 微利高频", weight = 2.0, pattern = 'scalp|剥头皮|高频(?:进出|交易)|high[- ]frequency' },
+  { label = "价格回归后卖出锁定利润", weight = 1.5, pattern = 'sell(?:s|ing)? to lock in profit|price reverts?|revert(?:s|ed)? to|回归后卖出|反弹后卖出|closing the position|平掉仓位' },
   { label = "资金周转", weight = 1.0, pattern = 'capital (?:turnover|efficiency)|资金(?:周转|利用率|效率)' },
 ]
 
@@ -38,6 +44,7 @@ id = "C"
 name = "挂单做市、返佣和机会性锁定"
 description = "两边挂单赚价差和返佣，机会出现时锁定配对；最贴合新费率，工程量最大。"
 terms = [
+  { label = "点名路线 C", weight = 1.0, pattern = '路线 ?C(?![A-Za-z])|route[ _-]?c(?![a-z])' },
   { label = "做市 / market making", weight = 2.0, pattern = 'market[- ]?mak(?:er|ing)|做市|流动性提供|liquidity provi' },
   { label = "挂单 / maker 订单", weight = 1.5, pattern = 'maker (?:order|side|fee|only)|limit orders? on both|挂单|限价单|post[- ]only|resting orders?' },
   { label = "返佣 / 奖励", weight = 2.0, pattern = 'rebate|返佣|流动性奖励|liquidity rewards?|maker rewards?' },

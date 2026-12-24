@@ -141,7 +141,12 @@ def search_links(http: Http, urls: list[str], queries: list[str], endpoint: str,
     """没有令牌时的检索：链接清单 → 嵌入接口 → 关键词过滤。返回 (逐条结果, 链接检查结果)。"""
     checks = verify_links(http, urls, endpoint)
     rows: list[dict] = []
+    seen: set[str] = set()
     for c in checks:
+        key = c.canonical_url or c.url
+        if key in seen:                                   # 同一条帖子的另一种写法：结果表里只记一次
+            continue
+        seen.add(key)
         text = c.doc.plain_text() if (c.doc is not None and c.status == "ok") else ""
         any_hit = False
         for q in queries:

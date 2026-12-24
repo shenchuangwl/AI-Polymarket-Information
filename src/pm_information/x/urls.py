@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 
 HOSTS = {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.x.com", "mobile.twitter.com",
          "m.twitter.com"}
-_POST = re.compile(r"^/(?P<user>[A-Za-z0-9_]{1,15})/status(?:es)?/(?P<id>\d{5,25})(?:/.*)?$")
+# 长文的地址是 /<用户>/article/<编号>，编号与帖子编号相同
+_POST = re.compile(r"^/(?P<user>[A-Za-z0-9_]{1,15})/(?:status(?:es)?|article)/(?P<id>\d{5,25})(?:/.*)?$")
 _ANON = re.compile(r"^/i/(?:web/)?status/(?P<id>\d{5,25})(?:/.*)?$")
 
 

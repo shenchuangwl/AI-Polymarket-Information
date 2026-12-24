@@ -102,7 +102,8 @@ def test_save_html_then_notion_dry_run(tmp_path, capsys):
     assert code == 0 and "完整度：full（适配器 html）" in out.out
     code, out = run(["x", "save", URL, "--html", str(page), "--to", "notion", "--dry-run"], tmp_path, capsys=capsys)
     assert code == 0
-    plan = json.loads(out.out[out.out.index("{"):])
+    plan = json.loads(out.out)                                      # 标准输出只有 JSON，可以直接交给别的程序
+    assert "完整度：full" in out.err
     assert plan["dry_run"] and plan["problems"] == [] and plan["requests"][0]["path"] == "/pages"
     assert plan["summary"]["by_type"]["image"] == 2 and plan["summary"]["by_type"]["embed"] == 2
     shell = tmp_path / "shell.html"

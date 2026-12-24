@@ -50,15 +50,17 @@ requests_per_second = 3
 [github]
 api_base = "https://api.github.com"
 per_query = 30                        # 每个检索词取前多少个结果
-max_repos = 400                       # 一次最多采集多少个仓库
+max_repos = 600                       # 一次最多采集多少个仓库
 deep_top = 30                         # 初评排在前多少名的仓库再读源码文件（用于证据行号和恶意代码检查）
 max_source_files = 24                 # 每个仓库最多读多少个源码文件
 max_file_bytes = 200000
 key_strategy = 10                     # 重点项目：策略类前 N 个
 key_data = 5                          # 重点项目：数据类前 N 个
+key_min_relevance = 0.5               # 策略类重点项目的前提：与所选周期涨跌市场的关联度不低于这个值（0–1）
 stale_days_gate = 365                 # 阶段 F 硬性门槛：主分支超过多少天没有更新就淘汰
 maintained_days = 180                 # 阶段 G 规则 R-03
 min_interval_seconds = 0.1
+workers = 4                           # 采集时并行的线程数（只读请求；不要调太大，避免触发限流）
 
 # 检索词。{tf} 会被替换成周期的各种写法；每组的 "all" 不随周期变化
 [github.queries.strategy]
@@ -115,18 +117,24 @@ source_files = 0.05                   # 读了源码文件内容
 install_hooks = ["preinstall", "install", "postinstall"]
 benign_hook_patterns = ['^husky( install)?$', '^patch-package$', '^node-gyp rebuild$', '^(npm|yarn|pnpm) run build$',
                         '^tsc( -p [\w./-]+)?$', '^prisma generate$', '^is-ci \|\| husky( install)?$']
-dangerous_hook_patterns = ['curl ', 'wget ', 'node -e', 'eval', 'base64', 'powershell', '\| *(sh|bash)', 'http://',
-                           'https://']
-popular_packages = ["ethers", "web3", "axios", "bignumber.js", "big.js", "dotenv", "express", "lodash", "ws",
-                    "requests", "aiohttp", "websockets", "pandas", "numpy", "py-clob-client", "web3.py",
-                    "python-dotenv", "eth-account", "viem", "typescript", "node-fetch", "@polymarket/clob-client"]
-sensitive_path_patterns = ['\.ssh\b', 'id_rsa', 'authorized_keys', 'wallet\.dat', 'keystore', '\.config/solana',
+dangerous_hook_patterns = ['curl ', 'wget ', 'powershell', '\| *(sh|bash)', 'http://', 'https://']   # 下载并执行：确凿
+inline_hook_patterns = ['node -e', 'python -c', 'eval', 'base64']                                    # 内联代码：待复核
+
+sensitive_path_patterns = ['\.ssh\b', 'id_rsa', 'authorized_keys', 'wallet\.dat\b', '\bkeystore\b', '\.config/solana',
                            'Local Storage/leveldb', 'os\.homedir\(\)', 'expanduser\(', '\.aws/credentials',
                            '\.npmrc', '\.bash_history']
 exfil_patterns = ['discord(app)?\.com/api/webhooks', 'api\.telegram\.org/bot', 'pastebin\.com', 'transfer\.sh',
                   'requestbin', 'webhook\.site', 'ngrok']
 star_spike_days = 90                  # 仓库创建不到这么多天
 star_spike_stars = 300                # 星标却超过这个数，且贡献者只有 1 人 → 待复核
+
+[github.malware.popular_packages]     # 依赖名只和同一生态的常用包比较（差一两个字符就提示）
+npm = ["ethers", "web3", "axios", "bignumber.js", "big.js", "dotenv", "express", "lodash", "ws", "viem", "typescript",
+       "node-fetch", "@polymarket/clob-client", "chalk", "react"]
+PyPI = ["requests", "aiohttp", "websockets", "pandas", "numpy", "py-clob-client", "web3", "python-dotenv",
+        "eth-account", "httpx", "pydantic"]
+"crates.io" = ["tokio", "serde", "reqwest", "ethers", "alloy", "dotenvy", "anyhow"]
+Go = []
 
 [osv]
 endpoint = "https://api.osv.dev/v1"
@@ -169,4 +177,35 @@ price = "免费（公共节点）；归档节点另计"
 latency = "取决于自己的轮询频率"
 limits = "公共节点 eth_getLogs 每次 100–1000 个区块，会随机限流"
 source = "https://docs.polymarket.com"
+as_of = "2026-12-24"
+
+# 以下三项来自厂商公开页面的自述（2026-12-24 经搜索引擎摘录），没有逐项实测；购买前请自己取样核对
+[[data_reference]]
+name = "Telonex"
+kind = "vendor"
+coverage = "逐笔成交、订单簿和报价，Parquet 文件"
+price = "单个交易所 99 美元，Pro 199 美元；可免费试用 5 个文件"
+latency = "未核实"
+limits = "未核实"
+source = "https://telonex.io/"
+as_of = "2026-12-24"
+
+[[data_reference]]
+name = "PolymarketData"
+kind = "vendor"
+coverage = "分钟级价格和订单簿（自述从 2025-08 起），成交（自述从 2022-11 起）"
+price = "付费套餐，成交历史按档位开放；具体价格未核实"
+latency = "未核实"
+limits = "未核实"
+source = "https://www.polymarketdata.co/"
+as_of = "2026-12-24"
+
+[[data_reference]]
+name = "PolyOrderbooks"
+kind = "vendor"
+coverage = "250 毫秒间隔的二级订单簿（加密和体育市场）"
+price = "入门档每月 19 美元，可取最近 30 天"
+latency = "自述 250 毫秒快照"
+limits = "未核实"
+source = "https://polyorderbooks.com/"
 as_of = "2026-12-24"

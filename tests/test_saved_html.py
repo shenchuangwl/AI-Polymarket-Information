@@ -207,3 +207,16 @@ def test_image_url_normalisation(src, expected):
 def test_non_media_urls_are_ignored():
     assert orig_image_url("https://pbs.twimg.com/profile_images/1/a_normal.jpg")[0] is None
     assert orig_image_url("data:image/png;base64,AAAA")[0] is None
+
+
+def test_committed_sample_files_parse_as_documented():
+    """README 里用的两个样例文件（自己构造的内容）。"""
+    from pathlib import Path
+    fixtures = Path(__file__).parent / "fixtures"
+    article = parse_saved_file(fixtures / "sample_article.mhtml", target_id=PID)
+    assert article.source_type == "x_article" and article.cover.media_id == "CoverImageAAAA1"
+    assert types(article) == ["paragraph", "embedded_post", "heading2", "bulleted", "bulleted", "image", "paragraph",
+                              "video", "heading2", "numbered", "numbered", "paragraph"]
+    assert article.blocks[1].child.media("video")[0].media_id == "1900000000000000555"
+    post = parse_saved_file(fixtures / "sample_post.html", target_id="1900000000000000002")
+    assert types(post) == ["paragraph", "image", "video", "embedded_post"] and "\n" in post.blocks[0].text()

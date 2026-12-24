@@ -35,8 +35,8 @@ class CheckFailed(Exception):
     """检查未通过或部分条目失败（退出码 4）。"""
 
 
-def say(*parts: Any) -> None:
-    print(redact(" ".join(str(p) for p in parts)))
+def say(*parts: Any, err: bool = False) -> None:
+    print(redact(" ".join(str(p) for p in parts)), flush=True, file=sys.stderr if err else sys.stdout)
 
 
 class Context:
@@ -100,7 +100,10 @@ def cmd_doctor(ctx: Context) -> int:
         if r.status_code != 200:
             return False, f"HTTP {r.status_code}"
         core = (r.json().get("resources") or {}).get("core") or {}
-        return True, f"HTTP 200；{'已带令牌' if token else '未带令牌'}，本小时剩余 {core.get('remaining', '?')} 次"
+        note = f"HTTP 200；{'已带令牌' if token else '未带令牌'}，本小时剩余 {core.get('remaining', '?')} 次"
+        if core.get("remaining") == 0:
+            note += "（额度已用完：等下一个小时，或设置 GITHUB_TOKEN，带令牌每小时 5000 次）"
+        return True, note
 
     def osv():
         r = http.post(config_mod.get(cfg, "osv.endpoint") + "/query",
@@ -208,10 +211,11 @@ def cmd_x_save(ctx: Context) -> int:
     a = ctx.args
     adapter = a.adapter or ("html" if a.html else "oembed")
     doc = _fetch_doc(ctx, a.url, adapter, a.html, a.thread)
-    say(f"{doc.url or a.url}")
-    say(_describe(doc))
+    quiet = a.dry_run                                      # --dry-run 时标准输出只放 JSON，说明文字走标准错误
+    say(f"{doc.url or a.url}", err=quiet)
+    say(_describe(doc), err=quiet)
     for w in doc.warnings:
-        say(f"提示：{w}")
+        say(f"提示：{w}", err=quiet)
     if doc.status == "error":
         raise CheckFailed("没有取到内容")
     if a.to == "notion" and doc.status == "ok" and a.dry_run:
@@ -289,9 +293,11 @@ def cmd_x_search(ctx: Context) -> int:
         write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
         checked = out.with_name(out.stem + "_links_checked.csv")
         write_atomic(checked, xs.checks_csv(checks))
-        ok = sum(1 for c in checks if c.status == "ok")
+        posts = {(c.canonical_url or c.url): c.status for c in checks}
+        ok = sum(1 for status in posts.values() if status == "ok")
         hit_posts = {r["post_id"] for r in rows if r["matched"] == "yes"}
-        say(f"来源：链接清单（{len(links)} 条）→ 官方嵌入接口。能打开 {ok} 条，命中关键词 {len(hit_posts)} 条。")
+        say(f"来源：链接清单（{len(links)} 条，去重后 {len(posts)} 条帖子）→ 官方嵌入接口。"
+            f"能打开 {ok} 条，命中关键词 {len(hit_posts)} 条。")
         for q in queries:
             say(f"  {q}：{sum(1 for r in rows if r['query'] == q)} 条")
         say(f"结果表：{out}；链接检查表：{checked}")
@@ -450,13 +456,15 @@ def cmd_github_search(ctx: Context) -> int:
 def cmd_github_collect(ctx: Context) -> int:
     from .github.collect import GitHub, collect_all
     a = ctx.args
-    cands = _load_candidates(ctx)["candidates"]
+    loaded = _load_candidates(ctx)
+    cands = loaded["candidates"]
     if a.limit:
         cands = cands[: a.limit]
     token = config_mod.secret("GITHUB_TOKEN")
     gap = float(config_mod.get(ctx.cfg, "github.min_interval_seconds", 0.1))
     gh = GitHub(ctx.http({"api.github.com": gap}, max_wait=120.0), token, config_mod.get(ctx.cfg, "github.api_base"))
-    records = collect_all(gh, cands, ctx.out, ctx.cfg, refresh=a.refresh, progress=say)
+    records = collect_all(gh, cands, ctx.out, ctx.cfg, refresh=a.refresh, progress=say,
+                          timeframe=loaded.get("timeframe", "all"))
     counts: dict[str, int] = {}
     for r in records:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -483,7 +491,14 @@ def cmd_github_evaluate(ctx: Context) -> int:
         manual = json.loads(Path(a.manual).read_text(encoding="utf-8"))
     timeframe = a.timeframe or cand.get("timeframe", "all")
     http = None if a.offline else ctx.http({"api.osv.dev": 0.2})
-    result = evaluate_all(records, reqs, ctx.cfg, rules, http, timeframe=timeframe, manual=manual, progress=say)
+    focus = list(a.focus or [])
+    if a.focus_file:
+        from .github.search import load_seed_file
+        if not Path(a.focus_file).is_file():
+            raise UsageError(f"找不到点名清单：{a.focus_file}")
+        focus += load_seed_file(a.focus_file)
+    result = evaluate_all(records, reqs, ctx.cfg, rules, http, timeframe=timeframe, manual=manual, progress=say,
+                          focus=focus)
     paths = write_evaluation(ctx.out, records, result, ctx.cfg)
     s = summary(records, result)
     write_atomic(_github_dir(ctx) / "summary.json", json.dumps(s, ensure_ascii=False, indent=1))
@@ -581,6 +596,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeframe", choices=["5m", "15m", "all"], help="按哪个周期算关联度；默认沿用 search 时的周期")
     p.add_argument("--manual", help="人工或 AI 复核结论（JSON：{\"owner/repo\": {\"malware_verdict\": \"clean\", \"reason\": \"…\"}}）")
     p.add_argument("--offline", action="store_true", help="不查询 OSV（R-07 会标为 conditional）")
+    p.add_argument("--focus", action="append", help="点名要深评的仓库（owner/repo），可重复；不论排名和门槛都会出五段评估")
+    p.add_argument("--focus-file", help="点名清单文件（每行一个仓库，或带 full_name 列的 CSV）")
     p.set_defaults(func=cmd_github_evaluate)
     p = gh.add_parser("report", help="生成 F-02、G-03、G-04、G-05 和重点项目的五段评估")
     p.add_argument("--baseline", help="上一次的评分表（CSV，含 repo_name 和 total_score 列），用于对照")

@@ -26,7 +26,7 @@ MANIFEST_NAMES = {"package.json", "requirements.txt", "requirements-dev.txt", "p
 CONFIG_TEMPLATES = re.compile(r"(?:^|/)(?:\.env\.(?:example|sample|template)|env\.example|config\.example\.[a-z]+|"
                               r"example\.env|\.env\.dist)$", re.I)
 CI_FILES = re.compile(r"^(?:\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.yml|\.circleci/config\.yml|\.travis\.yml)$")
-CODE_EXT = {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".rs", ".go", ".sol", ".sh"}
+CODE_EXT = {".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".rs", ".go", ".sol", ".sh"}
 VENDORED = re.compile(r"(?:^|/)(?:node_modules|dist|build|vendor|\.next|target|__pycache__|venv|\.venv|site-packages)/"
                       r"|\.min\.js$|\.d\.ts$")
 TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__|spec|e2e|integration)/|(?:^|/)test_[^/]+\.py$|[._-](?:test|spec)\.[a-z]+$",
@@ -221,7 +221,7 @@ def pick_source_files(rec: Mapping, limit: int, max_bytes: int) -> list[str]:
         except ValueError:
             scripts = {}
         for key in ("preinstall", "install", "postinstall", "prepare"):
-            for m in re.finditer(r"[\w./-]+\.(?:js|mjs|cjs|ts|sh|py)", str(scripts.get(key, ""))):
+            for m in re.finditer(r"[\w./-]+\.(?:mjs|cjs|mts|cts|tsx|js|ts|sh|py)\b", str(scripts.get(key, ""))):
                 hooked.append(m.group(0).lstrip("./"))
     paths = {e["path"] for e in tree}
     picked = [p for p in dict.fromkeys(hooked) if p in paths]
@@ -288,36 +288,54 @@ def load_all(out_dir: str | Path) -> list[dict]:
     return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(d.glob("*.json"))] if d.is_dir() else []
 
 
+def _collect_one(gh: GitHub, cand: Mapping, out_dir: str | Path, cfg: Mapping, refresh: bool,
+                 now: datetime | None) -> tuple[dict, bool]:
+    rec = None if refresh else load_record(out_dir, cand["full_name"])
+    if rec is None or rec.get("status") == "error":
+        rec = collect_meta(gh, cand)
+        is_seed = "seed" in rec["sources"]
+        if rec["status"] in ("ok", "archived") and (is_seed or not gate_by_meta(rec, cfg, now)):
+            collect_basic(gh, rec, cfg, now)
+        save_record(out_dir, rec)
+        return rec, True
+    # 已有记录：以最新的候选信息为准（来源、类别可能变了）
+    rec["sources"] = sorted(set(rec.get("sources") or []) | set(cand.get("sources") or []))
+    rec["category"] = cand.get("category", rec.get("category", "strategy"))
+    return rec, False
+
+
 def collect_all(gh: GitHub, candidates: list[Mapping], out_dir: str | Path, cfg: Mapping, *, refresh: bool = False,
-                progress: Callable[[str], None] | None = None, now: datetime | None = None) -> list[dict]:
-    from .evaluate import stage_f                           # 预排序要用初评分数
+                progress: Callable[[str], None] | None = None, now: datetime | None = None,
+                timeframe: str = "all") -> list[dict]:
+    """先读全部候选的元数据和完整记录，再给初评靠前的仓库和种子读源码文件。用少量线程并行（只读请求）。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .evaluate import select_key, stage_f               # 预排序要用初评分数
     gcfg = cfg.get("github") or {}
     say = progress or (lambda _msg: None)
+    todo = list(candidates[: int(gcfg.get("max_repos", 400))])
+    workers = max(1, int(gcfg.get("workers", 4)))
     records: list[dict] = []
-    for i, cand in enumerate(candidates[: int(gcfg.get("max_repos", 400))], 1):
-        rec = None if refresh else load_record(out_dir, cand["full_name"])
-        if rec is None or rec.get("status") == "error":
-            rec = collect_meta(gh, cand)
-            is_seed = "seed" in rec["sources"]
-            if rec["status"] in ("ok", "archived") and (is_seed or not gate_by_meta(rec, cfg, now)):
-                collect_basic(gh, rec, cfg, now)
-            save_record(out_dir, rec)
-            say(f"[{i}/{len(candidates)}] {rec['requested']} → {rec['status']}（{rec['level']}）")
-        else:                                              # 以最新的候选信息为准（来源、类别可能变了）
-            rec["sources"] = sorted(set(rec.get("sources") or []) | set(cand.get("sources") or []))
-            rec["category"] = cand.get("category", rec.get("category", "strategy"))
-        records.append(rec)
-    reqs = _requirements(cfg)
-    scored = [(stage_f(r, reqs, cfg, now)["total"], r) for r in records
-              if r.get("level") in ("basic", "deep") and r["status"] == "ok"]
-    scored.sort(key=lambda x: -x[0])
-    deep_top = int(gcfg.get("deep_top", 30))
-    targets = [r for _, r in scored[:deep_top]]
-    targets += [r for _, r in scored[deep_top:] if "seed" in r["sources"]]
-    for i, rec in enumerate(targets, 1):
-        if rec.get("level") != "deep":
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = pool.map(lambda c: _collect_one(gh, c, out_dir, cfg, refresh, now), todo)
+        for i, (rec, fresh) in enumerate(results, 1):
+            if fresh:
+                say(f"[{i}/{len(todo)}] {rec['requested']} → {rec['status']}（{rec['level']}）")
+            records.append(rec)
+        reqs = _requirements(cfg)
+        usable = [r for r in records if r.get("level") in ("basic", "deep") and r["status"] == "ok"]
+        f_all = {r["requested"]: stage_f(r, reqs, cfg, now) for r in usable}
+        sel = select_key(usable, f_all, cfg, timeframe, scale=2)   # 重点项目的候选多取一倍，保证深评时都有源码
+        wanted = sel["ranked"][: int(gcfg.get("deep_top", 30))] + sel["strategy"] + sel["data"]
+        wanted += [r["requested"] for r in usable if "seed" in r["sources"] and not f_all[r["requested"]]["eliminated"]]
+        by_name = {r["requested"]: r for r in usable}
+        targets = [by_name[n] for n in dict.fromkeys(wanted) if by_name[n].get("level") != "deep"]
+
+        def deepen(rec: dict) -> dict:
             collect_sources(gh, rec, cfg)
             save_record(out_dir, rec)
+            return rec
+        for i, rec in enumerate(pool.map(deepen, targets), 1):
             say(f"[源码 {i}/{len(targets)}] {rec['full_name']}：{len(rec['source_files'])} 个文件")
     return records
 

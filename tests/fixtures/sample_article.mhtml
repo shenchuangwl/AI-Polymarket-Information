@@ -1,0 +1,98 @@
+From: <Saved by Blink>
+Snapshot-Content-Location: https://x.com/sample_user/status/1900000000000000001
+Subject: sample
+Date: Mon, 2 Mar 2026 10:00:00 -0000
+MIME-Version: 1.0
+Content-Type: multipart/related;
+	type="text/html";
+	boundary="----MultipartBoundary--sample1----"
+
+
+------MultipartBoundary--sample1----
+Content-Type: text/html
+Content-ID: <frame-A1@mhtml.blink>
+Content-Transfer-Encoding: quoted-printable
+Content-Location: https://x.com/sample_user/status/1900000000000000001
+
+<!DOCTYPE html><html><head><title>sample</title></head><body><div id=3D"rea=
+ct-root"><main><article data-testid=3D"tweet" role=3D"article"><div data-te=
+stid=3D"Tweet-User-Avatar"><img alt=3D"" src=3D"https://pbs.twimg.com/profi=
+le_images/1000/sample_normal.jpg"></div><div data-testid=3D"User-Name"><a h=
+ref=3D"/sample_user"><span>=E6=A0=B7=E4=BE=8B=E4=BD=9C=E8=80=85</span></a><=
+a href=3D"/sample_user"><span>@sample_user</span></a></div><div data-testid=
+=3D"twitterArticleReadView"><div><a href=3D"/sample_user/article/1900000000=
+000000001/media/1"><div data-testid=3D"tweetPhoto"><img alt=3D"Image" src=
+=3D"https://pbs.twimg.com/media/CoverImageAAAA1?format=3Djpg&amp;name=3Dsma=
+ll"></div></a></div><div><div data-testid=3D"twitter-article-title"><span>=
+=E6=A0=B7=E4=BE=8B=E9=95=BF=E6=96=87=EF=BC=9A=E4=B8=80=E4=B8=AA=E8=99=9A=E6=
+=9E=84=E7=9A=84=E7=9F=AD=E5=91=A8=E6=9C=9F=E9=85=8D=E5=AF=B9=E6=80=9D=E8=B7=
+=AF</span></div><div data-testid=3D"twitterArticleRichTextView"><div class=
+=3D"DraftEditor-root"><div data-testid=3D"longformRichTextComponent"><div c=
+lass=3D"longform-unstyled" data-block=3D"true"><div class=3D"public-DraftSt=
+yleDefault-block"><span><span data-text=3D"true">=E8=BF=99=E6=98=AF=E4=B8=
+=80=E7=AF=87=E8=87=AA=E5=B7=B1=E6=9E=84=E9=80=A0=E7=9A=84=E9=95=BF=E6=96=87=
+=E6=A0=B7=E4=BE=8B=EF=BC=8C=E7=94=A8=E6=9D=A5=E6=BC=94=E7=A4=BA pm-info =E6=
+=80=8E=E6=A0=B7=E8=A7=A3=E6=9E=90=E4=BB=8E=E6=B5=8F=E8=A7=88=E5=99=A8=E4=BF=
+=9D=E5=AD=98=E7=9A=84=E7=BD=91=E9=A1=B5=E3=80=82=E6=8F=90=E5=88=B0 </span><=
+/span><div class=3D"css-wrap"><a href=3D"https://x.com/@some_project" role=
+=3D"link"><span><span data-text=3D"true">@some_project</span></span></a></d=
+iv><span><span data-text=3D"true"> =E5=92=8C </span></span><div class=3D"cs=
+s-wrap"><a href=3D"https://example.org/notes" role=3D"link"><span><span dat=
+a-text=3D"true">example.org</span></span></a></div><span><span data-text=3D=
+"true"> =E6=97=B6=E4=B8=8D=E4=BC=9A=E6=96=AD=E8=A1=8C=E3=80=82</span></span=
+></div></div><section contenteditable=3D"false" data-block=3D"true"><div><d=
+iv data-testid=3D"simpleTweet"><article data-testid=3D"tweet" role=3D"artic=
+le"><div data-testid=3D"Tweet-User-Avatar"><img alt=3D"" src=3D"https://pbs=
+.twimg.com/profile_images/1000/sample_normal.jpg"></div><div data-testid=3D=
+"User-Name"><a href=3D"/quoted_user"><span>Quoted Person</span></a><a href=
+=3D"/quoted_user"><span>@quoted_user</span></a></div><div data-testid=3D"tw=
+eetText" lang=3D"en">=E8=A2=AB=E5=BC=95=E7=94=A8=E7=9A=84=E5=B8=96=E5=AD=90=
+=EF=BC=9A=E4=B8=A4=E8=BE=B9=E5=90=88=E8=AE=A1=E6=88=90=E6=9C=AC=E4=BD=8E=E4=
+=BA=8E 1 =E6=89=8D=E4=B9=B0=E5=85=A5=E3=80=82</div><div data-testid=3D"twee=
+tPhoto"><div data-testid=3D"placementTracking"><div data-testid=3D"videoPla=
+yer"><div data-testid=3D"videoComponent"><img alt=3D"" src=3D"https://pbs.t=
+wimg.com/amplify_video_thumb/1900000000000000555/img/poster-sample.jpg"><vi=
+deo poster=3D"https://pbs.twimg.com/amplify_video_thumb/1900000000000000555=
+/img/poster-sample.jpg" preload=3D"none"><source type=3D"video/mp4" src=3D"=
+blob:https://x.com/local-object"></video></div></div></div></div><a href=3D=
+"/quoted_user/status/1800000000000000007"><time datetime=3D"2026-03-01T08:0=
+0:00.000Z">Mar 1, 2026</time></a><a href=3D"/quoted_user/status/18000000000=
+00000007/analytics">Views</a></article></div></div></section><h2 class=3D"l=
+ongform-header-two" data-block=3D"true"><div><span><span data-text=3D"true"=
+>=E8=A7=84=E5=88=99</span></span></div></h2><ul><li class=3D"longform-unord=
+ered-list-item" data-block=3D"true"><div><span><span data-text=3D"true">=E7=
+=AD=89=E4=B8=80=E4=BE=A7=E8=B7=8C=E5=88=B0 0.35 =E4=BB=A5=E4=B8=8B=E5=86=8D=
+=E4=B9=B0</span></span></div></li><li class=3D"longform-unordered-list-item=
+" data-block=3D"true"><div><span><span data-text=3D"true">=E4=B8=A4=E4=BE=
+=A7=E5=B9=B3=E5=9D=87=E6=88=90=E6=9C=AC=E5=90=88=E8=AE=A1=E4=BD=8E=E4=BA=8E=
+ 0.99</span></span></div></li></ul><section contenteditable=3D"false" data-=
+block=3D"true"><div><div data-testid=3D"tweetPhoto"><img alt=3D"Image" src=
+=3D"https://pbs.twimg.com/media/SampleImageAAA01?format=3Djpg&amp;name=3Dsm=
+all"></div></div></section><div class=3D"longform-unstyled" data-block=3D"t=
+rue"><div class=3D"public-DraftStyleDefault-block"><span><span data-text=3D=
+"true">=E5=9B=BE=E7=89=87=E5=9C=A8=E4=B8=8A=EF=BC=8C=E8=A7=86=E9=A2=91=E5=
+=9C=A8=E4=B8=8B=EF=BC=8C=E9=A1=BA=E5=BA=8F=E4=B8=8E=E5=8E=9F=E6=96=87=E4=B8=
+=80=E8=87=B4=E3=80=82</span></span></div></div><section contenteditable=3D"=
+false" data-block=3D"true"><div><div data-testid=3D"tweetPhoto"><div data-t=
+estid=3D"placementTracking"><div data-testid=3D"videoPlayer"><div data-test=
+id=3D"videoComponent"><img alt=3D"" src=3D"https://pbs.twimg.com/amplify_vi=
+deo_thumb/1900000000000000777/img/poster-sample.jpg"><video poster=3D"https=
+://pbs.twimg.com/amplify_video_thumb/1900000000000000777/img/poster-sample.=
+jpg" preload=3D"none"><source type=3D"video/mp4" src=3D"blob:https://x.com/=
+local-object"></video></div></div></div></div></div></section><h2 class=3D"=
+longform-header-two" data-block=3D"true"><div><span><span data-text=3D"true=
+">=E6=8F=90=E9=86=92</span></span></div></h2><ol><li class=3D"longform-orde=
+red-list-item" data-block=3D"true"><div><span><span data-text=3D"true">=E8=
+=BF=99=E5=8F=AA=E6=98=AF=E6=A0=B7=E4=BE=8B=E6=96=87=E5=AD=97</span></span><=
+/div></li><li class=3D"longform-ordered-list-item" data-block=3D"true"><div=
+><span><span data-text=3D"true">=E4=B8=8D=E6=9E=84=E6=88=90=E6=8A=95=E8=B5=
+=84=E5=BB=BA=E8=AE=AE</span></span></div></li></ol><div class=3D"longform-u=
+nstyled" data-block=3D"true"><div class=3D"public-DraftStyleDefault-block">=
+<span style=3D"font-weight: bold;"><span data-text=3D"true">=E5=8A=A0=E7=B2=
+=97=E7=9A=84=E4=B8=80=E5=8F=A5</span></span><span><span data-text=3D"true">=
+=EF=BC=8C=E4=BB=A5=E5=8F=8A=E9=92=B1=E5=8C=85=E5=9C=B0=E5=9D=80 0xab12ab12a=
+b12ab12ab12ab12ab12ab12ab12ab12 =E7=9A=84=E5=86=99=E6=B3=95=E3=80=82</span>=
+</span></div></div></div></div></div></div></div><a href=3D"/sample_user/st=
+atus/1900000000000000001"><time datetime=3D"2026-03-02T09:30:00.000Z">Mar 1=
+, 2026</time></a></article></main></div></body></html>
+------MultipartBoundary--sample1------

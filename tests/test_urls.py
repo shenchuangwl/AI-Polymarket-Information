@@ -12,6 +12,8 @@ CANON = "https://x.com/sample_user/status/1900000000000000001"
     "http://www.twitter.com/sample_user/status/1900000000000000001/",
     "mobile.twitter.com/sample_user/status/1900000000000000001/photo/1",
     "https://x.com/sample_user/statuses/1900000000000000001",
+    "https://x.com/sample_user/article/1900000000000000001",
+    "https://x.com/sample_user/article/1900000000000000001/media/1900000000000000002",
     "  https://X.com/sample_user/status/1900000000000000001#m  ",
 ])
 def test_variants_normalize_to_one_address(url):
