@@ -359,9 +359,13 @@ $ pm-info wallets export --resolve-profiles
 （上面的数字来自 2026-12-24 的一次真实运行：先用 `x search --source cli --save all` 存了 234 条帖子。）
 
 - `--expand-links`：对资料库里每个 `t.co` 短链接发一次请求，只读第一跳指向哪里，不去访问它指向的网站。指向 `polymarket.com/profile/<地址>` 或 `polymarket.com/@<地址>-<数字>` 的，地址就在链接里。
-- `--resolve-profiles`（隐含上一项）：指向 `polymarket.com/@<用户名>` 的，用 Polymarket 公开的用户搜索按名字查；只有恰好一个名字完全相同的用户时才采用它的钱包地址，没有或不止一个都不猜，原样记在 `profile_links.csv` 的 `status` 列（`resolved`、`not_found`、`ambiguous`、`failed`）。
-- 展开和查询的结果存在 `out/wallets/link_cache.json`，再执行不会重复请求；失败的不进缓存，下次接着试。`--max-links N` 限制一次新展开多少个。
-- `wallet_leads.csv` 的 `wallet` 列可以直接交给数据项目做筛选的候选清单。线索只说明“有人在帖子里提到过这个钱包”，是否真的盈利要用成交数据核实。
+- `--resolve-profiles`（隐含上一项）：指向 `polymarket.com/@<用户名>` 的，用 Polymarket 公开的用户搜索按名字查；只有恰好一个名字完全相同的用户时才采用它的钱包地址，没有或不止一个都不猜，原样记在 `profile_links.csv` 的 `status` 列（`resolved`、`not_found`、`ambiguous`、`failed`）。先数同名的人、再看钱包：两个同名用户里只有一个有钱包地址，也算不止一个。搜索接口一次最多回 20 条。接口回应的格式不认识时记 `failed`，不当成“没有这个人”。
+- 展开和查询的结果存在 `out/wallets/link_cache.json`，再执行不会重复请求。`--max-links N` 限制一次新展开多少个（0 表示这次不展开）。
+  - 短链接只有对方明确回答“没有这个链接”（404、410）才记成没有目标。限流（429）、拒绝（403）、5xx、连不上、没有跳转目标的页面都算失败：失败的不进缓存，再执行一次会接着试。
+  - 用户名同理：查询失败的不进缓存，再执行一次会接着查。`not_found`、`ambiguous` 这两种结果带着查询时间，超过 `wallets.negative_cache_days`（默认 7）天会重新查（对方以后可能改名、注册）。
+  - 缓存每新增 20 个结果写一次盘；按 Ctrl-C 或中途出错时，已经问到的也先写进去。缓存文件读回来时逐项校验，被改坏的条目当作没有缓存。
+- 退出码：这次新展开的短链接全部失败，或这次新查的用户名全部失败，是 3（结果文件照样先写出）；只有一部分失败是 0，终端输出里写明失败了几个。
+- `wallet_leads.csv` 的 `wallet` 列可以直接交给数据项目做筛选的候选清单：写进去的每个地址都校验过格式（`0x` 加 40 位小写十六进制）。线索只说明“有人在帖子里提到过这个钱包”，是否真的盈利要用成交数据核实。
 
 - 路线规则在 `routes.toml`（包内默认，可用配置覆盖）：每条规则是一个正则，命中计权重，得分达到阈值才归入。`X` 不是策略路线，用来放钱包线索、工具发布这类内容。归类表会列出每份资料命中的规则和原文片段。
 - `wallet_mentions.csv` 的列：`wallet, source_url, source_type, author, published_at, context, first_seen_at`。只收 0x（或 0X）开头的 40 位地址，统一成小写；交易哈希、已知合约地址、区块浏览器 `/token/` 和 `/tx/` 链接里的地址不会混进来。这个文件可以直接交给 AI-Polymarket-Data 作为候选钱包清单。
@@ -454,7 +458,7 @@ pm-info --config my.toml x search --links 链接清单.txt
 
 只属于自己这台机器的设置（例如默认启用本机会话后端、要采集的账号）写进 `config/local.toml` 或 `config/<名字>.local.toml`：这两种文件名已被 `.gitignore` 忽略，不会提交。
 
-常用的键：`x.default_timeframe`、`x.keywords`、`x.term_variants`、`x.max_cost_usd`、`x.search_source`、`x.cli.enabled`、`x.cli.backend`、`x.cli.min_interval_seconds`、`x.cli.max_calls_per_run`、`x.cli.fallback_accounts`、`x.cli.remote_queries`、`x.collect.*`、`notion.version`、`github.per_query`、`github.key_strategy`、`github.key_data`、`github.key_min_relevance`、`github.seeds`、`wallets.exclude`。配置和规则文件在读入时就检查：类型不对（该写数字的地方写了字符串）、正则写错、TOML 写错，都会指出是哪一项，退出码 2。要换路线规则或评估需求，在配置里写：
+常用的键：`x.default_timeframe`、`x.keywords`、`x.term_variants`、`x.max_cost_usd`、`x.search_source`、`x.cli.enabled`、`x.cli.backend`、`x.cli.min_interval_seconds`、`x.cli.max_calls_per_run`、`x.cli.fallback_accounts`、`x.cli.remote_queries`、`x.collect.*`、`notion.version`、`github.per_query`、`github.key_strategy`、`github.key_data`、`github.key_min_relevance`、`github.seeds`、`wallets.exclude`、`wallets.max_links`、`wallets.negative_cache_days`。配置和规则文件在读入时就检查：类型不对（该写数字的地方写了字符串）、正则写错、TOML 写错，都会指出是哪一项，退出码 2。要换路线规则或评估需求，在配置里写：
 
 ```toml
 [files]

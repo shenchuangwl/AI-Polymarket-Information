@@ -187,9 +187,10 @@ endpoint = "https://api.osv.dev/v1"
 max_packages = 60                     # 每个仓库最多查询多少个依赖
 
 [wallets]
-# wallets export --expand-links / --resolve-profiles（钱包线索）用到的三项
+# wallets export --expand-links / --resolve-profiles（钱包线索）用到的四项
 max_links = 500                       # 一次最多新展开多少个短链接，命令行 --max-links 优先
 min_interval_seconds = 0.3            # 展开短链接、查用户名时相邻两次请求的最小间隔
+negative_cache_days = 7               # 用户名“没查到”“同名多个”这两种结果在缓存里留几天，过期重新查
 profile_search_url = "https://gamma-api.polymarket.com/public-search"   # Polymarket 公开的用户搜索
 # 不是钱包的地址（合约、零地址）：不写进 wallet_mentions.csv
 exclude = [

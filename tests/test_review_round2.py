@@ -707,3 +707,297 @@ def test_markdown_table_cells_escape_what_would_render_as_links_images_or_html()
                     "\\`code\\`", "a\\|b", "back\\\\slash"):
         assert escaped in row
     assert row.count(" | ") == 6 and row.endswith("| https://x.com/a_user/status/1 |")      # 列数没有被撑破，链接列不动
+
+
+# ================================================================ 钱包线索（wallets export --expand-links / --resolve-profiles）
+
+from datetime import timedelta                                                    # noqa: E402
+
+import test_wallet_leads as TW                                                    # noqa: E402
+from pm_information import wallets                                                # noqa: E402
+from pm_information.http import NetworkError                                      # noqa: E402
+
+W2, W4 = TW.W2, TW.W4
+WALLET_DIR = ("out", "wallets")
+
+
+def wallet_file(tmp_path, name):
+    return tmp_path.joinpath(*WALLET_DIR, name)
+
+
+def cache_of(tmp_path) -> dict:
+    return _json.loads(wallet_file(tmp_path, "link_cache.json").read_text(encoding="utf-8"))
+
+
+def leads_txt(tmp_path) -> list[str]:
+    return wallet_file(tmp_path, "wallet_leads.txt").read_text(encoding="utf-8").split()
+
+
+def days_ago(days: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------- 1 短链接：只有 404 / 410 算“没有这个链接”
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(429), httpx.Response(503), httpx.Response(500), httpx.Response(403), httpx.Response(400),
+    httpx.Response(302),                                                         # 跳转，却没有给目标
+    httpx.Response(200, text="<html><body>Please verify you are human</body></html>"),      # 拦截页：没有跳转目标
+])
+def test_expand_reports_anything_but_a_target_or_a_missing_link_as_a_failure(make_http, response):
+    http = make_http(lambda req: response, max_retries=0)
+    with pytest.raises(NetworkError):
+        wallets.expand(http, "https://t.co/aaa111")
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_expand_returns_none_only_for_links_that_do_not_exist(make_http, status):
+    assert wallets.expand(make_http(lambda req: httpx.Response(status)), "https://t.co/aaa111") is None
+
+
+@pytest.mark.parametrize("status", [429, 503, 403])
+def test_refused_short_links_are_failures_that_are_not_cached_and_are_retried(tmp_path, capsys, status):
+    TW.fill_store(tmp_path, [TW.post("101", "profile https://t.co/aaa111 and https://t.co/bbb222")])
+    code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=lambda req: httpx.Response(status))
+    assert code == 3 and "新展开 0 个" in out.out and "失败 2 个" in out.out and "短链接" in out.err
+    assert cache_of(tmp_path)["links"] == {}                                     # 没有被当成“没有目标”写进缓存
+    world = TW.World()
+    code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=world)
+    assert code == 0 and sorted(world.calls) == ["t.co/aaa111", "t.co/bbb222"] and W2 in leads_txt(tmp_path)
+
+
+def test_one_refused_link_does_not_fail_the_run_and_missing_links_are_cached(tmp_path, capsys):
+    TW.fill_store(tmp_path, [TW.post("101", "a https://t.co/aaa111 b https://t.co/bbb222 c https://t.co/nope00")])
+
+    def world(req):
+        code = req.url.path.strip("/")
+        if code == "bbb222":
+            return httpx.Response(429)
+        return httpx.Response(301, headers={"Location": TW.TARGETS[code]}) if code in TW.TARGETS else httpx.Response(404)
+    code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=world)
+    assert code == 0 and "新展开 2 个" in out.out and "失败 1 个" in out.out and "再执行一次会接着试" in out.out
+    assert cache_of(tmp_path)["links"] == {"https://t.co/aaa111": TW.TARGETS["aaa111"], "https://t.co/nope00": ""}
+
+
+# ---------------------------------------------------------------- 5 展开到一半被中断：缓存留着；每 20 个写一次
+
+def many_links(n: int) -> list:
+    return [TW.post("101", " ".join(f"https://t.co/link{i:03d}" for i in range(n)))]
+
+
+def test_interrupt_while_expanding_keeps_what_was_already_asked(tmp_path, capsys):
+    TW.fill_store(tmp_path, many_links(5))
+    asked = []
+
+    def world(req):
+        if len(asked) == 2:
+            raise KeyboardInterrupt
+        asked.append(req.url.path)
+        return httpx.Response(301, headers={"Location": f"https://polymarket.com/profile/{W2}"})
+    code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=world)
+    assert code == 1 and "已中断" in out.err
+    assert sorted(cache_of(tmp_path)["links"]) == ["https://t.co/link000", "https://t.co/link001"]
+    later = TW.World()
+    code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=later)
+    assert code == 0 and "用缓存 2 个" in out.out and len(later.calls) == 3      # 重新执行：接着做剩下的
+
+
+def test_cache_is_written_every_twenty_new_links(tmp_path, capsys):
+    TW.fill_store(tmp_path, many_links(45))
+    on_disk = []
+
+    def world(req):
+        cache = wallet_file(tmp_path, "link_cache.json")
+        on_disk.append(len(_json.loads(cache.read_text(encoding="utf-8"))["links"]) if cache.exists() else 0)
+        return httpx.Response(404)
+    code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=world)
+    assert code == 0 and len(on_disk) == 45
+    assert (on_disk[19], on_disk[20], on_disk[39], on_disk[40]) == (0, 20, 20, 40)   # 第 21、41 次请求时，前 20、40 个已经在盘上
+    assert len(cache_of(tmp_path)["links"]) == 45
+
+
+def test_unexpected_error_while_resolving_still_writes_the_cache(tmp_path, capsys, monkeypatch):
+    TW.fill_store(tmp_path, [TW.post("101", "a https://t.co/aaa111 b https://polymarket.com/@Sample-Trader")])
+
+    def boom(http, url, handle):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(wallets, "resolve_handle", boom)
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=TW.World())
+    assert code == 1 and "RuntimeError" in out.err
+    assert cache_of(tmp_path)["links"] == {"https://t.co/aaa111": TW.TARGETS["aaa111"]}
+
+
+# ---------------------------------------------------------------- 7 用户名查询全部失败是退出码 3
+
+TWO_HANDLES = "see https://polymarket.com/@Sample-Trader and https://polymarket.com/@nobody-here"
+
+
+def refuse(req):
+    raise httpx.ConnectError("connection refused")
+
+
+@pytest.mark.parametrize("transport", [refuse, lambda req: httpx.Response(500), lambda req: httpx.Response(403)])
+def test_every_profile_lookup_failing_is_exit_3_after_the_files_are_written(tmp_path, capsys, transport):
+    TW.fill_store(tmp_path, [TW.post("101", f"wallet {TW.W1} " + TWO_HANDLES)])
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=transport)
+    assert code == 3 and "用户名查询全部失败" in out.err and "查询失败 2 个" in out.out
+    assert leads_txt(tmp_path) == [TW.W1]                                        # 结果文件照样先写出
+    assert {r["status"] for r in read_csv(wallet_file(tmp_path, "profile_links.csv"))} == {"failed"}
+    assert cache_of(tmp_path)["handles"] == {}
+
+
+def test_some_profile_lookups_failing_is_exit_0_and_says_they_will_be_asked_again(tmp_path, capsys):
+    TW.fill_store(tmp_path, [TW.post("101", TWO_HANDLES)])
+    asked = []
+
+    def world(req):
+        asked.append(req.url.params["q"])
+        if req.url.params["q"] == "nobody-here":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"profiles": TW.PROFILES["sample-trader"]})
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
+    assert code == 0 and "查询失败 1 个" in out.out and "再执行一次会接着查" in out.out
+    assert list(cache_of(tmp_path)["handles"]) == ["sample-trader"]              # 查询失败的不进缓存
+    asked.clear()
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
+    assert code == 3 and set(asked) == {"nobody-here"}                           # 这次新查的只有它，又失败了：退出码 3
+    readme = (TC.ROOT / "README.md").read_text(encoding="utf-8")
+    assert "查询失败的不进缓存，再执行一次会接着查" in readme
+
+
+# ---------------------------------------------------------------- 17 缓存文件被改坏；缓存和接口返回的值不能照单全收
+
+@pytest.mark.parametrize("cache", [
+    "[]", "null", '"text"', "42", "{{{",
+    '{"links": {"https://t.co/aaa111": 123}}',
+    '{"links": {"https://t.co/aaa111": null}, "handles": []}',
+    '{"links": [], "handles": "x"}',
+    '{"handles": {"sample-trader": {}}}',
+    '{"handles": {"sample-trader": "resolved"}}',
+    '{"handles": {"sample-trader": {"wallet": "not-a-wallet; rm -rf", "status": "resolved"}}}',
+    '{"handles": {"sample-trader": {"wallet": "", "status": "resolved"}}}',
+    '{"handles": {"sample-trader": {"wallet": "", "status": "made_up"}}}',
+    '{"handles": {"sample-trader": {"wallet": 7, "status": "not_found", "checked_at": "2026-12-24T00:00:00Z"}}}',
+])
+def test_damaged_cache_entries_are_treated_as_missing_not_trusted_and_not_fatal(tmp_path, capsys, cache):
+    TW.fill_store(tmp_path, [TW.post("101", "a https://t.co/aaa111 b https://polymarket.com/@Sample-Trader")])
+    wallet_file(tmp_path, "x").parent.mkdir(parents=True)
+    wallet_file(tmp_path, "link_cache.json").write_text(cache, encoding="utf-8")
+    world = TW.World()
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
+    assert code == 0, out.err
+    assert sorted(world.calls) == ["gamma-api.polymarket.com/public-search", "t.co/aaa111"]     # 坏的条目当作没有缓存：重新问
+    assert leads_txt(tmp_path) == sorted({W2, W4}) and all(wallets.is_wallet(w) for w in leads_txt(tmp_path))
+    assert cache_of(tmp_path)["handles"]["sample-trader"]["wallet"] == W4       # 写回去的是校验过的内容
+
+
+@pytest.mark.parametrize("payload", [[{"name": "Sample-Trader"}], {"profiles": {"items": []}}, {"profiles": "none"},
+                                     "text", 5])
+def test_resolve_handle_reports_an_unexpected_shape_as_failed(make_http, payload):
+    http = make_http(lambda req: httpx.Response(200, json=payload))
+    assert wallets.resolve_handle(http, TW.SEARCH, "Sample-Trader") == (None, "failed")
+
+
+def test_resolve_handle_treats_an_absent_or_empty_list_as_not_found(make_http):
+    """钉住已有行为：没有 profiles 这个键、或它是 null、是空列表，都是“没有这个人”。"""
+    for payload in ({}, {"profiles": None}, {"profiles": []}, {"events": [], "profiles": [{"name": "other"}, "junk", 3]}):
+        http = make_http(lambda req, p=payload: httpx.Response(200, json=p))
+        assert wallets.resolve_handle(http, TW.SEARCH, "Sample-Trader") == (None, "not_found")
+
+
+def test_search_answering_in_an_unknown_shape_is_not_cached_as_not_found(tmp_path, capsys):
+    TW.fill_store(tmp_path, [TW.post("101", "a https://t.co/aaa111 b https://polymarket.com/@Sample-Trader")])
+
+    def world(req):
+        if req.url.host == "t.co":
+            return httpx.Response(301, headers={"Location": TW.TARGETS["aaa111"]})
+        return httpx.Response(200, json={"profiles": {"items": [{"name": "Sample-Trader", "proxyWallet": W4}]}})
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
+    assert code == 3 and "查询失败 1 个" in out.out and "AttributeError" not in out.err
+    assert cache_of(tmp_path) == {"links": {"https://t.co/aaa111": TW.TARGETS["aaa111"]}, "handles": {}}
+
+
+def test_only_well_formed_wallets_reach_the_leads():
+    doc = TW.post("101", "x")
+    rows = wallets.build_leads(
+        [{"wallet": "0xnot-a-wallet", "source_url": "u", "author": "a", "published_at": ""}],
+        [{"kind": "handle", "value": "h", "wallet": "not-a-wallet; rm -rf", "status": "resolved", "profile_url": "p",
+          "short_link": "", "docs": [doc]},
+         {"kind": "wallet", "value": W2, "wallet": W2.upper(), "status": "wallet_in_link", "profile_url": "p",
+          "short_link": "", "docs": [doc]},
+         {"kind": "wallet", "value": W2, "wallet": W2, "status": "wallet_in_link", "profile_url": "p", "short_link": "",
+          "docs": [doc]}])
+    assert [r["wallet"] for r in rows] == [W2]
+
+
+# ---------------------------------------------------------------- 18 同名规则、主机判断、否定结果的缓存期限
+
+def test_two_users_with_the_same_name_are_ambiguous_even_when_one_has_no_wallet(make_http):
+    def answer(profiles):
+        return make_http(lambda req: httpx.Response(200, json={"profiles": profiles}))
+    other = "0x" + "33" * 20
+    assert wallets.resolve_handle(answer([{"name": "twins", "proxyWallet": ""}, {"name": "Twins", "proxyWallet": other}]),
+                                  TW.SEARCH, "twins") == (None, "ambiguous")
+    assert wallets.resolve_handle(answer([{"name": "twins"}, {"name": "twins", "proxyWallet": "0x1234"}]),
+                                  TW.SEARCH, "twins") == (None, "ambiguous")
+    assert wallets.resolve_handle(answer([{"name": "twins", "proxyWallet": other}, {"name": "TWINS", "proxyWallet": other}]),
+                                  TW.SEARCH, "twins") == (other, "resolved")     # 同一个用户列了两次：不算两个人
+
+
+def test_a_full_page_of_results_follows_the_same_rules(make_http):
+    near = [{"name": f"sample-trader-{i}", "proxyWallet": "0x" + f"{i:02d}" * 20} for i in range(20)]
+    http = make_http(lambda req: httpx.Response(200, json={"profiles": near}))
+    assert wallets.resolve_handle(http, TW.SEARCH, "sample-trader") == (None, "not_found")       # 满 20 条、没有同名
+    exact = near[:19] + [{"name": "Sample-Trader", "proxyWallet": W4}]
+    http = make_http(lambda req: httpx.Response(200, json={"profiles": exact}))
+    assert wallets.resolve_handle(http, TW.SEARCH, "sample-trader") == (W4, "resolved")          # 满 20 条、恰好一个同名
+
+
+@pytest.mark.parametrize("url", [
+    "https://evil.example\\@polymarket.com/@victim",
+    "https://polymarket.com\\@evil.example/@victim",
+    "https://polymarket.com/@vic\\tim",
+    "https://polymarket.com\\/@victim",
+    f"https://polymarket.com/profile\\{W2}",
+])
+def test_profile_addresses_containing_a_backslash_are_rejected(url):
+    assert wallets.profile_ref(url) is None
+
+
+def test_negative_lookup_results_expire_and_are_asked_again(tmp_path, capsys):
+    TW.fill_store(tmp_path, TW.docs_for_cli())
+    links = {f"https://t.co/{code}": target for code, target in TW.TARGETS.items()}
+    handles = {"sample-trader": {"wallet": "", "status": "not_found", "checked_at": days_ago(8)},      # 过期：重新查
+               "nobody-here": {"wallet": "", "status": "not_found", "checked_at": days_ago(1)},        # 还新：用缓存
+               "twins": {"wallet": "", "status": "ambiguous"}}                                         # 没有查询时间：重新查
+    wallet_file(tmp_path, "x").parent.mkdir(parents=True)
+    wallet_file(tmp_path, "link_cache.json").write_text(_json.dumps({"links": links, "handles": handles}), encoding="utf-8")
+    asked = []
+
+    def world(req):
+        asked.append(req.url.params["q"].lower())
+        return httpx.Response(200, json={"profiles": TW.PROFILES.get(req.url.params["q"].lower(), [])})
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
+    assert code == 0 and sorted(asked) == ["sample-trader", "twins"]
+    cached = cache_of(tmp_path)["handles"]
+    assert cached["sample-trader"]["status"] == "resolved" and cached["sample-trader"]["wallet"] == W4
+    assert cached["twins"]["status"] == "ambiguous" and cached["twins"]["checked_at"] >= days_ago(0.01)
+    assert cached["nobody-here"]["checked_at"] == handles["nobody-here"]["checked_at"]
+    asked.clear()
+    wallet_file(tmp_path, "link_cache.json").write_text(_json.dumps({"links": links, "handles": handles}), encoding="utf-8")
+    code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world,
+                    cfg="[wallets]\nnegative_cache_days = 30\n")
+    assert code == 0 and asked == ["twins"]                                      # 期限可以在配置里改
+    assert config.load_config()["wallets"]["negative_cache_days"] == 7
+
+
+# ---------------------------------------------------------------- 19 --max-links 的检查在写文件之前
+
+def test_negative_max_links_is_rejected_before_anything_is_written(tmp_path, capsys):
+    TW.fill_store(tmp_path, TW.docs_for_cli())
+    world = TW.World()
+    code, out = run(["wallets", "export", "--expand-links", "--max-links", "-1"], tmp_path, capsys, transport=world)
+    assert code == 2 and "--max-links" in out.err and out.out == "" and world.calls == []
+    assert not wallet_file(tmp_path, "x").parent.exists()
+    code, out = run(["wallets", "export", "--expand-links", "--max-links", "0"], tmp_path, capsys, transport=world)
+    assert code == 0 and world.calls == [] and "还有 7 个没有展开" in out.out     # 0 是合法的：这次一个都不展开

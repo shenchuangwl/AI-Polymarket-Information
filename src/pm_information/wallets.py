@@ -4,16 +4,22 @@
 钱包线索（wallet_leads.csv）在此之外再做两步，都要联网、都只读公开内容、不用登录：
 1. 帖子里的短链接（t.co）只读第一跳，看它指向哪里；指向 Polymarket 个人主页的留下。
 2. 个人主页是 /profile/<地址> 或 /@<地址>-<数字> 的，地址就在链接里；是 /@<用户名> 的，
-   用 Polymarket 公开的用户搜索按名字查，只有恰好一个同名用户时才采用它的钱包地址。"""
+   用 Polymarket 公开的用户搜索按名字查，只有恰好一个同名用户时才采用它的钱包地址。
+
+查询结果缓存在输出目录的 link_cache.json 里。那个文件可能被手改或写坏，所以读回来时逐项校验，
+不合格的条目当作没有缓存；写进线索文件的每个地址都再过一遍 is_wallet。"""
 
 from __future__ import annotations
 
 import html
+import json
 import re
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterable, Mapping
 from urllib.parse import urljoin, urlsplit
 
-from .http import Http
+from .http import Http, NetworkError
 from .log import redact
 from .model import Document, now_iso
 
@@ -22,8 +28,8 @@ _ADDR = re.compile(r"(?<![0-9A-Za-z])0[xX][0-9a-fA-F]{40}(?![0-9A-Za-z])")
 _NOT_A_WALLET = re.compile(r"/(?:token|tx)/$", re.I)       # 区块浏览器的代币页、交易页：路径里的是合约地址或哈希
 
 
-def is_wallet(value: str) -> bool:
-    return bool(re.fullmatch(r"0x[0-9a-f]{40}", value))
+def is_wallet(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"0x[0-9a-f]{40}", value))
 
 
 def _texts(doc: Document) -> Iterable[str]:
@@ -128,6 +134,8 @@ def direct_profile_links(docs: Iterable[Document]) -> dict[str, list[Document]]:
 
 def profile_ref(url: str) -> tuple[str, str] | None:
     """Polymarket 个人主页的地址 → ("wallet", 小写地址) 或 ("handle", 用户名)；别的一律 None。"""
+    if not isinstance(url, str) or "\\" in url:             # 浏览器把反斜杠当成斜杠，这里的解析不会：两边看到的主机不一样，不认
+        return None
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -144,39 +152,107 @@ def profile_ref(url: str) -> tuple[str, str] | None:
     return ("wallet", as_addr.group(1).lower()) if as_addr else ("handle", m.group(1))
 
 
+class LinkExpandError(NetworkError):
+    """短链接服务给了预料之外的回应（限流、拒绝、5xx、没有跳转目标）：这次没有展开成，不进缓存，下次再试。"""
+
+
 def expand(http: Http, link: str) -> str | None:
-    """短链接指向哪里。只发一次请求、只读第一跳，不去访问它指向的网站。查不到（404 等）返回 None；
-    连不上抛 NetworkError，由调用方计数。不是短链接的一律拒绝（不拿任意地址去发请求）。"""
+    """短链接指向哪里。只发一次请求、只读第一跳，不去访问它指向的网站。不是短链接的一律拒绝（不拿任意地址去发请求）。
+
+    只有 404 和 410 算“没有这个短链接”，返回 None（调用方可以把它记进缓存）。限流（429）、拒绝（403）、5xx、
+    跳转却没给目标、200 却找不到跳转目标（拦截页），都抛 LinkExpandError；连不上抛 NetworkError。两者都由调用方计为失败。"""
     parts = urlsplit(link)
     if parts.scheme != "https" or (parts.hostname or "").lower() not in SHORT_HOSTS:
         raise ValueError(f"不是短链接：{redact(link)[:60]}")
     resp = http.request("GET", link, follow_redirects=False)
-    if 300 <= resp.status_code < 400:
+    code = resp.status_code
+    if code in (404, 410):
+        return None
+    if 300 <= code < 400:
         target = resp.headers.get("Location") or ""
-        return urljoin(link, target) if target else None
-    if resp.status_code == 200:                            # 对浏览器它回一个带 meta refresh 的页面
+        if target:
+            return urljoin(link, target)
+        raise LinkExpandError(f"短链接服务返回 HTTP {code}，但没有给出跳转目标")
+    if code == 200:                                        # 对浏览器它回一个带 meta refresh 的页面
         m = _META_REFRESH.search(resp.text) or _JS_REPLACE.search(resp.text)
         if m:
             return html.unescape(m.group(1).replace("\\/", "/"))
-    return None
+        raise LinkExpandError("短链接服务返回了一个没有跳转目标的页面（可能是拦截页）")
+    raise LinkExpandError(f"短链接服务返回 HTTP {code}")
 
 
 def resolve_handle(http: Http, search_url: str, handle: str) -> tuple[str | None, str]:
     """用户名 → (钱包地址, 状态)。状态：resolved | not_found | ambiguous | failed。
-    只认名字完全相同（不分大小写）的用户；一个都没有是 not_found，不止一个是 ambiguous，都不猜。"""
+
+    只认名字完全相同（不分大小写）的用户：一个都没有是 not_found；不止一个是 ambiguous——先数人头再看钱包，
+    两个同名用户里只有一个有钱包也算不止一个；都不猜。接口一次最多回 20 条，满 20 条时规则不变。
+    回应的形状不认识（最外层不是对象、profiles 不是列表）是 failed：接口改了格式不能当成“没有这个人”记进缓存。"""
     resp = http.get(search_url, params={"q": handle, "search_profiles": "true", "limit_per_type": 20})
     if resp.status_code != 200:
         return None, "failed"
     try:
-        profiles = (resp.json() or {}).get("profiles") or []
+        data = resp.json()
     except ValueError:
         return None, "failed"
-    same = {str(p.get("proxyWallet") or "").lower() for p in profiles
-            if isinstance(p, dict) and str(p.get("name") or "").lower() == handle.lower()}
-    same = {w for w in same if is_wallet(w)}
-    if len(same) == 1:
-        return same.pop(), "resolved"
-    return None, ("ambiguous" if same else "not_found")
+    if not isinstance(data, dict):
+        return None, "failed"
+    profiles = data.get("profiles")
+    if profiles is None:                                   # 没有这个键或是 null：没有搜到用户
+        profiles = []
+    if not isinstance(profiles, list):
+        return None, "failed"
+    owners = {str(p.get("proxyWallet") or "").strip().lower() for p in profiles
+              if isinstance(p, dict) and str(p.get("name") or "").lower() == handle.lower()}
+    if len(owners) > 1:
+        return None, "ambiguous"
+    wallet = next(iter(owners), "")
+    return (wallet, "resolved") if is_wallet(wallet) else (None, "not_found")
+
+
+# ---- 查询缓存（link_cache.json）
+
+NEGATIVE = ("not_found", "ambiguous")                      # 这两种结果有期限：对方以后可能改名、注册
+
+
+def _age_days(stamp: object, now: datetime) -> float | None:
+    try:
+        then = datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return (now - then).total_seconds() / 86400
+
+
+def read_cache(path: str | Path, negative_days: float, now: datetime | None = None) -> tuple[dict[str, str], dict[str, dict]]:
+    """读缓存并逐项校验，返回（短链接 → 目标，用户名 → {wallet, status, checked_at}）。读不了、不合格的都当作没有缓存：
+
+    - 最外层必须是对象；短链接的目标必须是字符串（空字符串表示“没有这个短链接”）。
+    - 用户名条目：resolved 的钱包必须是合法地址；not_found / ambiguous 的钱包必须为空，并且要有查询时间，
+      超过 negative_days 天（或时间在未来）的作废，下次重新查。别的状态一律不认。"""
+    now = now or datetime.now(timezone.utc)
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    data = data if isinstance(data, dict) else {}
+    raw_links = data.get("links") if isinstance(data.get("links"), dict) else {}
+    raw_handles = data.get("handles") if isinstance(data.get("handles"), dict) else {}
+    links = {k: v for k, v in raw_links.items() if isinstance(k, str) and isinstance(v, str)}
+    handles: dict[str, dict] = {}
+    for key, hit in raw_handles.items():
+        if not isinstance(key, str) or not isinstance(hit, dict):
+            continue
+        wallet, status, stamp = hit.get("wallet"), hit.get("status"), hit.get("checked_at")
+        if status == "resolved" and is_wallet(wallet):
+            handles[key] = {"wallet": wallet, "status": status, "checked_at": stamp if isinstance(stamp, str) else ""}
+        elif status in NEGATIVE and wallet == "":
+            age = _age_days(stamp, now)
+            if age is not None and -1 <= age <= negative_days:
+                handles[key] = {"wallet": "", "status": status, "checked_at": stamp}
+    return links, handles
+
+
+def dump_cache(links: Mapping[str, str], handles: Mapping[str, dict]) -> str:
+    return json.dumps({"links": dict(links), "handles": dict(handles)}, ensure_ascii=False, indent=1, sort_keys=True)
 
 
 def build_leads(text_rows: list[dict], profiles: list[dict]) -> list[dict]:
@@ -184,11 +260,13 @@ def build_leads(text_rows: list[dict], profiles: list[dict]) -> list[dict]:
     {kind, value, wallet, status, profile_url, short_link, docs}。"""
     rows: dict[tuple[str, str, str], dict] = {}
     for r in text_rows:
+        if not is_wallet(r["wallet"]):                     # 线索文件的 wallet 列会直接交给别的程序：只放格式正确的地址
+            continue
         rows[(r["wallet"], "text", r["source_url"])] = {
             "wallet": r["wallet"], "via": "text", "handle": "", "profile_url": "", "short_link": "",
             "source_url": r["source_url"], "author": r["author"], "published_at": r["published_at"]}
     for p in profiles:
-        if not p.get("wallet"):
+        if not is_wallet(p.get("wallet")):
             continue
         via = "link" if p["kind"] == "wallet" else "profile"
         for doc in p["docs"]:
