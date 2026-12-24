@@ -1,0 +1,14 @@
+/.local/
+.env
+.env.*
+!.env.example
+/data/
+/out/
+/dist/
+/build/
+*.egg-info/
+.venv/
+__pycache__/
+.pytest_cache/
+*.log
+/release_notes.md

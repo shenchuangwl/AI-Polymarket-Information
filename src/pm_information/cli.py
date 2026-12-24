@@ -1,0 +1,642 @@
+"""pm-info 命令行。
+
+退出码：0 成功；1 运行错误；2 参数错误；3 接口不可用；4 检查未通过或部分条目失败。
+帖子的 unavailable、not_found、not_a_post 是正常结果，不算失败。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from . import config as config_mod
+from . import evidence as evidence_mod
+from . import routes as routes_mod
+from . import wallets as wallets_mod
+from .http import Http, NetworkError
+from .log import redact, setup
+from .model import Document
+from .store import Store, write_atomic
+
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_CHECK = 0, 1, 2, 3, 4
+STATUS_TEXT = {"ok": "成功", "unavailable": "不可用（作者限制，嵌入接口返回 403）", "not_found": "不存在或已删除",
+               "not_a_post": "不是帖子地址", "error": "出错"}
+
+
+class UsageError(Exception):
+    """参数或前提条件不满足（退出码 2）。"""
+
+
+class CheckFailed(Exception):
+    """检查未通过或部分条目失败（退出码 4）。"""
+
+
+def say(*parts: Any) -> None:
+    print(redact(" ".join(str(p) for p in parts)))
+
+
+class Context:
+    def __init__(self, args: argparse.Namespace, transport=None, sleep=None):
+        self.args = args
+        self.sleep = sleep
+        config_mod.load_env_file(".env")
+        self.cfg = config_mod.load_config(args.config)
+        self.out = config_mod.out_dir(self.cfg, args.out_dir)
+        self.transport = transport
+        self._https: list[Http] = []
+
+    def http(self, min_interval: dict[str, float] | None = None, max_wait: float = 60.0) -> Http:
+        h = self.cfg.get("http") or {}
+        extra = {"sleep": self.sleep} if self.sleep is not None else {}
+        client = Http(transport=self.transport, timeout=float(h.get("timeout_seconds", 20)),
+                      max_retries=int(h.get("max_retries", 4)), max_wait=max_wait, min_interval=min_interval, **extra,
+                      user_agent=f"{(self.cfg.get('general') or {}).get('user_agent', 'pm-information')}/{__version__}")
+        self._https.append(client)
+        return client
+
+    def x_http(self) -> Http:
+        gap = float(config_mod.get(self.cfg, "x.min_interval_seconds", 0.5))
+        return self.http({"publish.x.com": gap, "api.x.com": 1.0})
+
+    def store(self) -> Store:
+        return Store(self.out)
+
+    def close(self) -> None:
+        for c in self._https:
+            c.close()
+
+
+# ---------------------------------------------------------------- doctor
+
+def cmd_doctor(ctx: Context) -> int:
+    cfg = ctx.cfg
+    http = ctx.http()
+    http.max_retries = 1
+    rows: list[tuple[str, str, str]] = []
+    failed = False
+
+    def probe(name: str, fn) -> None:
+        nonlocal failed
+        try:
+            ok, detail = fn()
+        except NetworkError as exc:
+            ok, detail = False, f"连不上：{exc}"
+        rows.append((name, "可用" if ok else "不可用", detail))
+        failed = failed or not ok
+
+    def x_embed():
+        r = http.get(config_mod.get(cfg, "x.oembed_endpoint"),
+                     params={"omit_script": "1", "dnt": "1", "url": "https://x.com/jack/status/20"})
+        return r.status_code == 200, f"HTTP {r.status_code}"
+
+    def github():
+        token = config_mod.secret("GITHUB_TOKEN")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        r = http.get(config_mod.get(cfg, "github.api_base") + "/rate_limit", headers=headers)
+        if r.status_code != 200:
+            return False, f"HTTP {r.status_code}"
+        core = (r.json().get("resources") or {}).get("core") or {}
+        return True, f"HTTP 200；{'已带令牌' if token else '未带令牌'}，本小时剩余 {core.get('remaining', '?')} 次"
+
+    def osv():
+        r = http.post(config_mod.get(cfg, "osv.endpoint") + "/query",
+                      json={"package": {"name": "left-pad", "ecosystem": "npm"}})
+        return r.status_code == 200, f"HTTP {r.status_code}"
+
+    probe("X 嵌入接口", x_embed)
+    probe("GitHub API", github)
+    probe("OSV 漏洞库", osv)
+    token = config_mod.secret("NOTION_TOKEN")
+    if token:
+        def notion():
+            r = http.get(config_mod.get(cfg, "notion.api_base") + "/users/me",
+                         headers={"Authorization": f"Bearer {token}",
+                                  "Notion-Version": config_mod.get(cfg, "notion.version")})
+            return r.status_code == 200, f"HTTP {r.status_code}"
+        probe("Notion API", notion)
+    else:
+        rows.append(("Notion API", "未配置", "没有 NOTION_TOKEN：--to notion 只能用 --dry-run"))
+    rows.append(("X 官方 API", "已配置（未调用，避免产生费用）" if config_mod.secret("X_BEARER_TOKEN") else "未配置",
+                 "只有 --adapter api 和 x search 会用到"))
+    for name, state, detail in rows:
+        say(f"{name:<12} {state:<8} {detail}")
+    say("结论：" + ("有必需的接口不可用，请检查网络或代理设置" if failed else "必需的接口全部可用"))
+    return EXIT_UNAVAILABLE if failed else EXIT_OK
+
+
+# ---------------------------------------------------------------- x
+
+def _describe(doc: Document) -> str:
+    parts = [f"状态：{STATUS_TEXT.get(doc.status, doc.status)}"]
+    if doc.status == "ok":
+        counts: dict[str, int] = {}
+        for b in doc.iter_blocks():
+            counts[b.type] = counts.get(b.type, 0) + 1
+        parts.append(f"完整度：{doc.completeness}（适配器 {doc.adapter}）")
+        parts.append("内容：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    return "；".join(parts)
+
+
+def _fetch_doc(ctx: Context, url: str, adapter: str, html: str | None, thread: bool) -> Document:
+    from .x.oembed import fetch_oembed, status_doc
+    from .x.urls import parse_x_url
+    xurl = parse_x_url(url)
+    if xurl.kind == "invalid":
+        raise UsageError(f"{xurl.reason}：{url}")
+    if xurl.kind == "not_a_post":
+        return status_doc(xurl, "not_a_post", xurl.reason)
+    if adapter == "oembed":
+        return fetch_oembed(ctx.x_http(), xurl, config_mod.get(ctx.cfg, "x.oembed_endpoint"))
+    if adapter == "html":
+        from .x.saved_html import SavedHtmlError, parse_saved_file
+        if not html:
+            raise UsageError("--adapter html 需要同时给出 --html <保存的网页文件>")
+        try:
+            return parse_saved_file(html, target_id=xurl.post_id, thread=thread)
+        except SavedHtmlError as exc:
+            raise CheckFailed(str(exc)) from exc
+    if adapter == "api":
+        from .x.official_api import XApiError, fetch_post
+        token = config_mod.secret("X_BEARER_TOKEN")
+        if not token:
+            raise UsageError("--adapter api 需要环境变量 X_BEARER_TOKEN（官方 API 按量计费）")
+        say(f"将调用 X 官方 API 读取 1 条帖子，预计费用 {config_mod.get(ctx.cfg, 'x.cost_per_post_usd')} 美元")
+        try:
+            return fetch_post(ctx.x_http(), token, xurl, config_mod.get(ctx.cfg, "x.api_base"))
+        except XApiError as exc:
+            if exc.status in (401, 403):
+                raise UsageError(str(exc)) from exc
+            raise
+    raise UsageError(f"不认识的适配器：{adapter}")
+
+
+def _to_notion(ctx: Context, doc: Document, dry_run: bool) -> int:
+    from .notion import blocks as nb
+    ncfg = ctx.cfg.get("notion") or {}
+    max_children, max_text = int(ncfg.get("max_children", 100)), int(ncfg.get("max_text", 2000))
+    if dry_run:
+        reqs = nb.build_requests(doc, {"type": "page_id", "page_id": "<NOTION_PARENT_ID>"},
+                                 max_children=max_children, max_text=max_text)
+        problems = nb.validate_requests(reqs, max_children=max_children, max_text=max_text)
+        children = [c for r in reqs for c in r["json"]["children"]]
+        print(json.dumps({"dry_run": True, "notion_version": ncfg.get("version"), "requests": reqs,
+                          "summary": {"requests": len(reqs), "blocks": len(children), "by_type": nb.summarize(children)},
+                          "problems": problems}, ensure_ascii=False, indent=2))
+        return EXIT_CHECK if problems else EXIT_OK
+    token, parent = config_mod.secret("NOTION_TOKEN"), config_mod.secret("NOTION_PARENT_ID")
+    if not token or not parent:
+        raise UsageError("--to notion 需要环境变量 NOTION_TOKEN 和 NOTION_PARENT_ID；只想看将要写入的内容，请加 --dry-run")
+    from .notion.client import NotionClient
+    gap = 1.0 / max(float(ncfg.get("requests_per_second", 3)), 0.1)
+    client = NotionClient(ctx.http({"api.notion.com": gap}), token, state_path=ctx.out / "store" / "notion_state.json",
+                          base=ncfg.get("api_base", "https://api.notion.com/v1"), version=ncfg.get("version", "2025-09-03"),
+                          max_children=max_children, max_text=max_text)
+    outcome = client.save(doc, parent)
+    text = {"created": "已新建页面", "resumed": "已从上次中断的位置续写完成", "exists": "这条帖子已经保存过，没有新建页面",
+            "exists_changed": "这条帖子已经保存过，但内容与上次不同：没有新建页面。要重新写入，请先删除旧页面和本地记录"}
+    say(f"Notion：{text[outcome.action]}；页面 {outcome.page_id}；块 {outcome.blocks_written}/{outcome.blocks_total}")
+    if outcome.url:
+        say(f"保存位置：{outcome.url}")
+    return EXIT_OK
+
+
+def cmd_x_save(ctx: Context) -> int:
+    a = ctx.args
+    adapter = a.adapter or ("html" if a.html else "oembed")
+    doc = _fetch_doc(ctx, a.url, adapter, a.html, a.thread)
+    say(f"{doc.url or a.url}")
+    say(_describe(doc))
+    for w in doc.warnings:
+        say(f"提示：{w}")
+    if doc.status == "error":
+        raise CheckFailed("没有取到内容")
+    if a.to == "notion" and doc.status == "ok" and a.dry_run:
+        return _to_notion(ctx, doc, True)
+    if a.dry_run:
+        print(doc.to_json())
+        return EXIT_OK
+    res = ctx.store().save(doc)
+    if res.json_path is not None:
+        note = {"created": "已保存", "updated": "已更新", "unchanged": "内容没有变化，沿用已保存的文件",
+                "kept_existing": "已有更完整的版本，保留原文件"}[res.action]
+        say(f"{note}。保存位置：{res.md_path}")
+    else:
+        say(f"没有正文可保存；结果已记入清单：{ctx.store().manifest_path}")
+    if a.to == "notion" and doc.status == "ok":
+        return _to_notion(ctx, doc, False)
+    return EXIT_OK
+
+
+def cmd_x_batch(ctx: Context) -> int:
+    from .x.search import checks_csv, read_links, verify_links
+    links = read_links(ctx.args.file)
+    if not links:
+        raise UsageError(f"链接清单是空的：{ctx.args.file}")
+    checks = verify_links(ctx.x_http(), links, config_mod.get(ctx.cfg, "x.oembed_endpoint"))
+    store = ctx.store()
+    counts: dict[str, int] = {}
+    for c in checks:
+        counts[c.status] = counts.get(c.status, 0) + 1
+        saved = store.save(c.doc) if c.doc is not None else None
+        where = f" → {saved.md_path}" if saved is not None and saved.md_path else ""
+        say(f"{c.status:<12} {c.canonical_url or c.url}{where}")
+    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "batch_results.csv"
+    write_atomic(out, checks_csv(checks))
+    say(f"共 {len(checks)} 条：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())) + f"。结果表：{out}")
+    if counts.get("error"):
+        raise CheckFailed(f"有 {counts['error']} 条出错")
+    return EXIT_OK
+
+
+def cmd_x_verify(ctx: Context) -> int:
+    from .x.search import checks_csv, read_links, verify_links
+    links = read_links(ctx.args.file)
+    if not links:
+        raise UsageError(f"链接清单是空的：{ctx.args.file}")
+    checks = verify_links(ctx.x_http(), links, config_mod.get(ctx.cfg, "x.oembed_endpoint"))
+    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "x" / "verify_links.csv"
+    write_atomic(out, checks_csv(checks))
+    counts: dict[str, int] = {}
+    for c in checks:
+        counts[c.status] = counts.get(c.status, 0) + 1
+    say(f"检查了 {len(checks)} 条链接：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items())) + f"。结果表：{out}")
+    if counts.get("error"):
+        raise CheckFailed(f"有 {counts['error']} 条出错")
+    return EXIT_OK
+
+
+def cmd_x_search(ctx: Context) -> int:
+    from .x import search as xs
+    a, cfg = ctx.args, ctx.cfg
+    timeframe = a.timeframe or config_mod.get(cfg, "x.default_timeframe", "all")
+    try:
+        queries = a.query or xs.keywords_for(cfg, timeframe)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    variants = config_mod.get(cfg, "x.term_variants", {})
+    token = config_mod.secret("X_BEARER_TOKEN")
+    out = Path(a.out) if a.out else ctx.out / "x" / "search_results.csv"
+    say("关键词：" + "；".join(queries))
+    if a.links:
+        links = xs.read_links(a.links)
+        if not links:
+            raise UsageError(f"链接清单是空的：{a.links}")
+        rows, checks = xs.search_links(ctx.x_http(), links, queries, config_mod.get(cfg, "x.oembed_endpoint"), variants)
+        write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
+        checked = out.with_name(out.stem + "_links_checked.csv")
+        write_atomic(checked, xs.checks_csv(checks))
+        ok = sum(1 for c in checks if c.status == "ok")
+        hit_posts = {r["post_id"] for r in rows if r["matched"] == "yes"}
+        say(f"来源：链接清单（{len(links)} 条）→ 官方嵌入接口。能打开 {ok} 条，命中关键词 {len(hit_posts)} 条。")
+        for q in queries:
+            say(f"  {q}：{sum(1 for r in rows if r['query'] == q)} 条")
+        say(f"结果表：{out}；链接检查表：{checked}")
+        if any(c.status == "error" for c in checks):
+            raise CheckFailed("有链接检查出错")
+        return EXIT_OK
+    if not token:
+        raise UsageError(
+            "没有 X_BEARER_TOKEN，无法调用官方搜索接口（本工具不抓取网页）。两种办法：\n"
+            "  1. 在 .env 里设置 X_BEARER_TOKEN（官方 API 按量计费，每读一条帖子约 "
+            f"{config_mod.get(cfg, 'x.cost_per_post_usd')} 美元）；\n"
+            "  2. 把你整理的帖子链接存成文本文件（每行一个），再运行：pm-info x search --links 链接清单.txt")
+    max_results = int(a.max_results or config_mod.get(cfg, "x.search_max_results", 20))
+    limit = float(a.max_cost_usd if a.max_cost_usd is not None else config_mod.get(cfg, "x.max_cost_usd", 1.0))
+    try:
+        cost = xs.check_cost(len(queries), max(10, min(max_results, 100)), float(config_mod.get(cfg, "x.cost_per_post_usd")),
+                             limit)
+    except xs.CostLimitError as exc:
+        raise UsageError(str(exc)) from exc
+    say(f"预计费用最多 {cost:.3f} 美元（上限 {limit:.3f} 美元）；官方“最近搜索”只覆盖最近 7 天")
+    from .x.official_api import XApiError
+    try:
+        rows = xs.search_api(ctx.x_http(), token, queries, max_results=max_results,
+                             base=config_mod.get(cfg, "x.api_base"), variants=variants)
+    except XApiError as exc:
+        if exc.status in (401, 403):
+            raise UsageError(str(exc)) from exc
+        raise
+    write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
+    say(f"来源：X 官方 API。取回 {len(rows)} 条。结果表：{out}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- import / evidence / routes / wallets
+
+def cmd_import_md(ctx: Context) -> int:
+    from .importers.markdown import import_markdown
+    a, store = ctx.args, ctx.store()
+    for path in a.files:
+        if not Path(path).is_file():
+            raise UsageError(f"找不到文件：{path}")
+    for path in a.files:
+        doc = import_markdown(path, source_url=a.source_url, author=a.author, handle=a.handle,
+                              published_at=a.published_at)
+        res = store.save(doc)
+        say(f"{res.action:<10} {doc.doc_id} {Path(path).name}（{len(doc.blocks)} 个块，来源 {doc.url or '未写'}）")
+    return EXIT_OK
+
+
+def cmd_evidence_build(ctx: Context) -> int:
+    items = evidence_mod.build(ctx.store().iter_docs())
+    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "evidence" / "evidence.jsonl"
+    evidence_mod.write_jsonl(items, out)
+    say(f"证据 {len(items)} 条，来自 {len({i['doc_id'] for i in items})} 份资料。文件：{out}")
+    if not items:
+        raise CheckFailed("资料库是空的：先用 x save / x batch / import md 保存内容")
+    return EXIT_OK
+
+
+def cmd_evidence_check(ctx: Context) -> int:
+    a = ctx.args
+    ev_path = Path(a.evidence) if a.evidence else ctx.out / "evidence" / "evidence.jsonl"
+    if not ev_path.is_file():
+        raise UsageError(f"找不到证据包：{ev_path}（先运行 pm-info evidence build）")
+    if not Path(a.document).is_file():
+        raise UsageError(f"找不到文档：{a.document}")
+    res = evidence_mod.check(Path(a.document).read_text(encoding="utf-8"), evidence_mod.load_jsonl(ev_path))
+    say(f"结论 {res.conclusions} 条，引用 {res.citations} 处，问题 {len(res.problems)} 个")
+    for p in res.problems[:200]:
+        say("  " + p)
+    if not res.ok:
+        raise CheckFailed("引用检查未通过")
+    say("引用检查通过：每条结论都有编号，编号都存在，数字都能在所引片段里找到")
+    return EXIT_OK
+
+
+def cmd_routes(ctx: Context) -> int:
+    rules = config_mod.load_named(ctx.cfg, "routes", "routes.toml")
+    rows = routes_mod.classify_docs(ctx.store().iter_docs(), rules)
+    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "routes" / "routes.md"
+    write_atomic(out, routes_mod.to_markdown(rows, rules))
+    write_atomic(out.with_suffix(".json"), json.dumps(rows, ensure_ascii=False, indent=1))
+    for r in rows:
+        say(f"{r['primary']}  {'、'.join(r['routes']):<6} {r['title'][:50]}")
+    say(f"共 {len(rows)} 份资料。归类表：{out}")
+    if not rows:
+        raise CheckFailed("资料库是空的")
+    return EXIT_OK
+
+
+def cmd_wallets_export(ctx: Context) -> int:
+    from .x.search import to_csv
+    rows = wallets_mod.extract(ctx.store().iter_docs(), ctx.cfg)
+    bad = [r["wallet"] for r in rows if not wallets_mod.is_wallet(r["wallet"])]
+    out = Path(ctx.args.out) if ctx.args.out else ctx.out / "wallets" / "wallet_mentions.csv"
+    write_atomic(out, to_csv(rows, wallets_mod.FIELDS))
+    say(f"钱包 {len({r['wallet'] for r in rows})} 个，出处 {len(rows)} 条。文件：{out}")
+    if bad:
+        raise CheckFailed(f"有 {len(bad)} 个地址格式无效")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- github
+
+def _github_dir(ctx: Context) -> Path:
+    return ctx.out / "github"
+
+
+def _load_candidates(ctx: Context) -> dict:
+    p = _github_dir(ctx) / "candidates.json"
+    if not p.is_file():
+        raise UsageError(f"找不到候选清单：{p}（先运行 pm-info github search）")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _records_for(ctx: Context, candidates: list[dict]) -> list[dict]:
+    from .github.collect import load_record
+    recs = []
+    for c in candidates:
+        rec = load_record(ctx.out, c["full_name"])
+        if rec is not None:
+            rec["category"] = c.get("category", rec.get("category", "strategy"))
+            recs.append(rec)
+    return recs
+
+
+def cmd_github_search(ctx: Context) -> int:
+    from .github.search import GitHubError, run_search
+    a = ctx.args
+    token = config_mod.secret("GITHUB_TOKEN")
+    if not token:
+        say("提示：没有 GITHUB_TOKEN，搜索接口每分钟只有 10 次、每小时 60 次，可能不够用")
+    for f in a.seed_file or []:
+        if not Path(f).is_file():
+            raise UsageError(f"找不到候选池文件：{f}")
+    try:
+        result = run_search(ctx.http(max_wait=120.0), token, ctx.cfg, a.timeframe, a.seed_file)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    except GitHubError as exc:
+        if exc.status in (403, 429):
+            raise NetworkError(f"{exc}（搜索额度用完，稍后再试，或设置 GITHUB_TOKEN）") from exc
+        raise
+    out = _github_dir(ctx) / "candidates.json"
+    write_atomic(out, json.dumps(result, ensure_ascii=False, indent=1))
+    for q in result["queries"]:
+        say(f"  [{q['category']}] {q['query']}：{q['results']} 个")
+    cats: dict[str, int] = {}
+    for c in result["candidates"]:
+        cats[c["category"]] = cats.get(c["category"], 0) + 1
+    say(f"周期 {result['timeframe']}；检索词 {len(result['queries'])} 个；合并去重后候选 {len(result['candidates'])} 个"
+        f"（策略类 {cats.get('strategy', 0)}，数据类 {cats.get('data', 0)}）。清单：{out}")
+    return EXIT_OK
+
+
+def cmd_github_collect(ctx: Context) -> int:
+    from .github.collect import GitHub, collect_all
+    a = ctx.args
+    cands = _load_candidates(ctx)["candidates"]
+    if a.limit:
+        cands = cands[: a.limit]
+    token = config_mod.secret("GITHUB_TOKEN")
+    gap = float(config_mod.get(ctx.cfg, "github.min_interval_seconds", 0.1))
+    gh = GitHub(ctx.http({"api.github.com": gap}, max_wait=120.0), token, config_mod.get(ctx.cfg, "github.api_base"))
+    records = collect_all(gh, cands, ctx.out, ctx.cfg, refresh=a.refresh, progress=say)
+    counts: dict[str, int] = {}
+    for r in records:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    full = sum(1 for r in records if r.get("level") in ("basic", "deep"))
+    say(f"采集 {len(records)} 个仓库：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        + f"；有完整记录的 {full} 个；读了源码的 {sum(1 for r in records if r.get('level') == 'deep')} 个；"
+          f"本次 API 请求 {gh.calls} 次。原始记录：{_github_dir(ctx) / 'raw'}")
+    return EXIT_OK
+
+
+def cmd_github_evaluate(ctx: Context) -> int:
+    from .github.report import evaluate_all, summary, write_evaluation
+    a = ctx.args
+    cand = _load_candidates(ctx)
+    records = _records_for(ctx, cand["candidates"])
+    if not records:
+        raise UsageError("还没有采集记录（先运行 pm-info github collect）")
+    reqs = config_mod.load_named(ctx.cfg, "requirements", "requirements.toml")
+    rules = config_mod.load_named(ctx.cfg, "routes", "routes.toml")
+    manual = {}
+    if a.manual:
+        if not Path(a.manual).is_file():
+            raise UsageError(f"找不到复核文件：{a.manual}")
+        manual = json.loads(Path(a.manual).read_text(encoding="utf-8"))
+    timeframe = a.timeframe or cand.get("timeframe", "all")
+    http = None if a.offline else ctx.http({"api.osv.dev": 0.2})
+    result = evaluate_all(records, reqs, ctx.cfg, rules, http, timeframe=timeframe, manual=manual, progress=say)
+    paths = write_evaluation(ctx.out, records, result, ctx.cfg)
+    s = summary(records, result)
+    write_atomic(_github_dir(ctx) / "summary.json", json.dumps(s, ensure_ascii=False, indent=1))
+    say(f"候选 {s['candidates']} 个；完整记录 {s['full_records']} 个；阶段 F 完整评分 {s['f_complete']} 个，"
+        f"未被门槛淘汰 {s['f_not_eliminated']} 个（A {s['grades']['A']}、B {s['grades']['B']}、C {s['grades']['C']}、"
+        f"D {s['grades']['D']}）")
+    say(f"重点项目：策略类 {len(s['key_strategy'])} 个，数据类 {len(s['key_data'])} 个；达到推荐标准 {len(s['recommended'])} 个；"
+        f"恶意代码检查：clean {s['malware']['clean']}、待复核 {s['malware']['review']}、fail {s['malware']['fail']}")
+    say("输出：" + "；".join(str(p) for p in paths.values()))
+    return EXIT_OK
+
+
+def cmd_github_report(ctx: Context) -> int:
+    from .github.report import write_reports
+    a = ctx.args
+    cand = _load_candidates(ctx)
+    ev = _github_dir(ctx) / "evaluation.json"
+    if not ev.is_file():
+        raise UsageError(f"找不到评估结果：{ev}（先运行 pm-info github evaluate）")
+    result = json.loads(ev.read_text(encoding="utf-8"))
+    records = _records_for(ctx, cand["candidates"])
+    for name in ("baseline", "audit_notes"):
+        value = getattr(a, name)
+        if value and not Path(value).is_file():
+            raise UsageError(f"找不到文件：{value}")
+    notes = Path(a.audit_notes).read_text(encoding="utf-8") if a.audit_notes else None
+    paths = write_reports(ctx.out, records, result, ctx.cfg, baseline=a.baseline,
+                          baseline_label=a.baseline_label or "", audit_notes=notes)
+    for key, p in paths.items():
+        if not key.startswith("project:"):
+            say(f"{key}: {p}")
+    say(f"重点项目五段评估 {sum(1 for k in paths if k.startswith('project:'))} 份：{_github_dir(ctx) / 'projects'}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- 解析
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="pm-info",
+                                 description="收集、整理、评估 Polymarket 策略信息的命令行工具，只读，不交易。")
+    ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("--config", help="自定义配置文件（TOML），只写要覆盖的键")
+    ap.add_argument("--out-dir", help="输出目录，默认是当前目录下的 out/")
+    ap.add_argument("--verbose", action="store_true", help="显示调试日志（已脱敏）")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="命令")
+    sub.add_parser("doctor", help="检查各接口是否可用").set_defaults(func=cmd_doctor)
+
+    tf_help = "周期：5m、15m 或 all（两组都查）"
+    x = sub.add_parser("x", help="保存和检索 X 帖子").add_subparsers(dest="x_cmd", required=True, metavar="子命令")
+    p = x.add_parser("save", help="保存一条帖子")
+    p.add_argument("url", help="帖子链接，可带 ?s=20 等参数")
+    p.add_argument("--html", help="自己从浏览器保存的网页文件（.mhtml、.html 或复制的 outerHTML）")
+    p.add_argument("--adapter", choices=["oembed", "html", "api"], help="默认 oembed；给了 --html 就用 html；api 会产生费用")
+    p.add_argument("--thread", action="store_true", help="把同一作者紧跟着的回帖一起并入（只对 html 适配器有效）")
+    p.add_argument("--to", choices=["local", "notion"], default="local", help="保存到本地（默认）或同时写入 Notion")
+    p.add_argument("--dry-run", action="store_true", help="只输出将要保存或发送的内容，不写入、不联网写 Notion")
+    p.set_defaults(func=cmd_x_save)
+    p = x.add_parser("batch", help="按链接清单批量保存（默认适配器）")
+    p.add_argument("file", help="链接清单，每行一个")
+    p.add_argument("--out", help="结果表路径（CSV）")
+    p.set_defaults(func=cmd_x_batch)
+    p = x.add_parser("verify-links", help="逐条检查链接能否打开，输出 CSV")
+    p.add_argument("file", help="链接清单，每行一个")
+    p.add_argument("--out", help="结果表路径（CSV）")
+    p.set_defaults(func=cmd_x_verify)
+    p = x.add_parser("search", help="关键词检索（有令牌用官方 API；没有令牌用链接清单）")
+    p.add_argument("--query", action="append", help="关键词，可重复；不写就用配置里的默认关键词")
+    p.add_argument("--timeframe", choices=["5m", "15m", "all"], help=tf_help)
+    p.add_argument("--links", help="自己整理的帖子链接清单：逐条走官方嵌入接口，再按关键词过滤")
+    p.add_argument("--max-cost-usd", type=float, help="官方 API 的费用上限，默认 1 美元")
+    p.add_argument("--max-results", type=int, help="每个关键词最多取回多少条（10–100）")
+    p.add_argument("--out", help="结果表路径（CSV）")
+    p.set_defaults(func=cmd_x_search)
+
+    imp = sub.add_parser("import", help="导入本地资料").add_subparsers(dest="imp_cmd", required=True, metavar="子命令")
+    p = imp.add_parser("md", help="导入本地 Markdown")
+    p.add_argument("files", nargs="+", help="Markdown 文件")
+    p.add_argument("--source-url", help="原文网址（也可以写在文件开头的元数据里）")
+    p.add_argument("--author")
+    p.add_argument("--handle")
+    p.add_argument("--published-at")
+    p.set_defaults(func=cmd_import_md)
+
+    gh = sub.add_parser("github", help="检索和评估开源项目（只读，不安装不运行）") \
+        .add_subparsers(dest="gh_cmd", required=True, metavar="子命令")
+    p = gh.add_parser("search", help="检索并合并候选仓库")
+    p.add_argument("--timeframe", choices=["5m", "15m", "all"], default="all", help=tf_help)
+    p.add_argument("--seed-file", action="append", help="额外的候选池文件（CSV 或每行一个仓库），可重复")
+    p.set_defaults(func=cmd_github_search)
+    p = gh.add_parser("collect", help="用 GitHub API 采集候选仓库的静态内容")
+    p.add_argument("--refresh", action="store_true", help="忽略已有记录，全部重新采集")
+    p.add_argument("--limit", type=int, help="只采集前 N 个候选（调试用）")
+    p.set_defaults(func=cmd_github_collect)
+    p = gh.add_parser("evaluate", help="阶段 F 初评和阶段 G 深评")
+    p.add_argument("--timeframe", choices=["5m", "15m", "all"], help="按哪个周期算关联度；默认沿用 search 时的周期")
+    p.add_argument("--manual", help="人工或 AI 复核结论（JSON：{\"owner/repo\": {\"malware_verdict\": \"clean\", \"reason\": \"…\"}}）")
+    p.add_argument("--offline", action="store_true", help="不查询 OSV（R-07 会标为 conditional）")
+    p.set_defaults(func=cmd_github_evaluate)
+    p = gh.add_parser("report", help="生成 F-02、G-03、G-04、G-05 和重点项目的五段评估")
+    p.add_argument("--baseline", help="上一次的评分表（CSV，含 repo_name 和 total_score 列），用于对照")
+    p.add_argument("--baseline-label", help="上一次评分的名称，例如 2026-02-25")
+    p.add_argument("--audit-notes", help="证据链接抽查记录（Markdown），附在 G-03 末尾")
+    p.set_defaults(func=cmd_github_report)
+
+    ev = sub.add_parser("evidence", help="证据包").add_subparsers(dest="ev_cmd", required=True, metavar="子命令")
+    p = ev.add_parser("build", help="从本地资料库生成 evidence.jsonl")
+    p.add_argument("--out", help="输出路径")
+    p.set_defaults(func=cmd_evidence_build)
+    p = ev.add_parser("check", help="检查整合文档的引用")
+    p.add_argument("document", help="整合文档（Markdown）")
+    p.add_argument("--evidence", help="证据包路径，默认 out/evidence/evidence.jsonl")
+    p.set_defaults(func=cmd_evidence_check)
+
+    p = sub.add_parser("routes", help="把资料归到策略路线 A/B/C 并给出依据")
+    p.add_argument("--out", help="输出路径（Markdown）")
+    p.set_defaults(func=cmd_routes)
+    w = sub.add_parser("wallets", help="钱包清单").add_subparsers(dest="w_cmd", required=True, metavar="子命令")
+    p = w.add_parser("export", help="提取 0x 地址 → wallet_mentions.csv")
+    p.add_argument("--out", help="输出路径（CSV）")
+    p.set_defaults(func=cmd_wallets_export)
+    return ap
+
+
+def main(argv: list[str] | None = None, transport=None, sleep=None) -> int:
+    """transport 和 sleep 只给离线测试用：换掉真实网络和真实等待。"""
+    args = build_parser().parse_args(argv)
+    setup(args.verbose)
+    ctx = None
+    try:
+        ctx = Context(args, transport, sleep)
+        return args.func(ctx)
+    except (UsageError, config_mod.ConfigError) as exc:
+        print(redact(f"参数错误：{exc}"), file=sys.stderr)
+        return EXIT_USAGE
+    except NetworkError as exc:
+        print(redact(f"接口不可用：{exc}"), file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    except CheckFailed as exc:
+        print(redact(f"未通过：{exc}"), file=sys.stderr)
+        return EXIT_CHECK
+    except KeyboardInterrupt:
+        print("已中断；已完成的部分保留在输出目录里，重新执行会接着做", file=sys.stderr)
+        return EXIT_ERROR
+    except OSError as exc:
+        print(redact(f"文件读写出错：{exc}"), file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:                               # noqa: BLE001 - 兜底：给出脱敏后的错误，不打印堆栈
+        print(redact(f"运行出错：{type(exc).__name__}: {exc}"), file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        if ctx is not None:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

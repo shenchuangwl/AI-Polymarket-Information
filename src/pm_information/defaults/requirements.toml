@@ -1,0 +1,215 @@
+# 项目评估需求（阶段 F、G 用）。evidence_terms 是正则（忽略大小写），在仓库描述、标签、README、文件路径和源码里查找。
+# 证据强度：没有 0；只在描述或标签里 0.5；README 明确写出 0.75；有对应的代码文件 0.9；代码和测试都有 1.0。
+
+# ---- 阶段 F 功能匹配的五个子项（合计 35 分）----
+[[feature]]
+id = "data"
+name = "数据"
+points = 7
+evidence_terms = ['order ?book', 'websocket|wss://', 'price[_ ]?history|historical', 'gamma[-_.]api|gamma api', 'data[-_.]api', 'subgraph', 'parquet|sqlite|postgres|duckdb']
+
+[[feature]]
+id = "polymarket_api"
+name = "Polymarket 接口"
+points = 10
+evidence_terms = ['py[-_]clob[-_]client|clob[-_]client|@polymarket/|polymarket[-_]sdk|py[-_]sdk|ts[-_]sdk', 'clob\.polymarket\.com', 'gamma-api\.polymarket\.com', 'data-api\.polymarket\.com', 'ws-subscriptions-clob']
+
+[[feature]]
+id = "backtest"
+name = "回测"
+points = 8
+evidence_terms = ['back[-_ ]?test', 'paper[-_ ]?trad', 'dry[-_ ]?run', 'simulat', 'replay']
+
+[[feature]]
+id = "execution"
+name = "执行"
+points = 6
+evidence_terms = ['create[_ ]?(?:and[_ ]?post[_ ]?)?order|post[_ ]?order|place[_ ]?order|createOrder|postOrder|placeOrder', 'cancel[_ ]?(?:all|order)|cancelOrder', 'limit order|market order|FOK|GTC|GTD']
+
+[[feature]]
+id = "risk"
+name = "风控"
+points = 4
+evidence_terms = ['risk', 'max[_ ]?(?:position|exposure|loss|size)', 'stop[_ -]?loss', 'kill[_ -]?switch|circuit[_ -]?breaker', 'drawdown']
+
+# ---- 阶段 G 需求：策略类 ----
+[[requirement]]
+req_id = "S-01"
+category = "strategy"
+description = "接入 Polymarket CLOB：下单、撤单、查询订单"
+priority = "P0"
+weight = 10
+must_have = true
+evidence_terms = ['py[-_]clob[-_]client|clob[-_]client|@polymarket/|py[-_]sdk|ts[-_]sdk|rs[-_]clob', 'clob\.polymarket\.com']
+
+[[requirement]]
+req_id = "S-02"
+category = "strategy"
+description = "支持 crypto 短周期涨跌市场（5 分钟或 15 分钟）：能找到当前这一场并取到两边的代币"
+priority = "P0"
+weight = 10
+must_have = true
+evidence_terms = ['up[-_ ]?down|up[-_ ]or[-_ ]down', '(?<![0-9])(?:5|15)[-_ ]?(?:m|min|minute)s?\b', 'btc-updown|eth-updown|updown-(?:5|15)m']
+
+[[requirement]]
+req_id = "S-03"
+category = "strategy"
+description = "实时行情：订单簿或最优买卖价（WebSocket 或轮询）"
+priority = "P0"
+weight = 8
+must_have = true
+evidence_terms = ['websocket|wss://|ws-subscriptions', 'order ?book|best[_ ]?(?:ask|bid)|get_order_book|getOrderBook']
+
+[[requirement]]
+req_id = "S-04"
+category = "strategy"
+description = "配对成本逻辑：两边合计成本低于 1 时买入，或对两条腿做对冲"
+priority = "P0"
+weight = 9
+must_have = true
+evidence_terms = ['pair[_ -]?cost|combined[_ ]?(?:cost|price)|sum[_ ]?(?:target|threshold)', 'arbitrage|arb\b', 'hedg', 'both (?:sides|outcomes)|yes.{0,6}no.{0,12}(?:<|less)']
+
+[[requirement]]
+req_id = "S-05"
+category = "strategy"
+description = "订单执行与状态管理：下单、撤单、成交回报"
+priority = "P0"
+weight = 8
+must_have = true
+evidence_terms = ['create[_ ]?(?:and[_ ]?post[_ ]?)?order|post[_ ]?order|place[_ ]?order|createOrder|postOrder|placeOrder', 'cancel[_ ]?(?:all|order)|cancelOrder', 'fill(?:ed|s)?\b|order[_ ]?status']
+
+[[requirement]]
+req_id = "S-06"
+category = "strategy"
+description = "风控扩展点：仓位上限、单日亏损、止损或熔断"
+priority = "P0"
+weight = 8
+must_have = true
+evidence_terms = ['max[_ ]?(?:position|exposure|loss|size|shares)', 'stop[_ -]?loss|daily[_ ]?loss', 'kill[_ -]?switch|circuit[_ -]?breaker', 'risk[_ ]?(?:manager|limit|control|check)']
+
+[[requirement]]
+req_id = "S-07"
+category = "strategy"
+description = "回测或模拟盘（不下真实订单就能验证）"
+priority = "P1"
+weight = 6
+must_have = false
+evidence_terms = ['back[-_ ]?test', 'paper[-_ ]?trad', 'dry[-_ ]?run', 'simulat']
+
+[[requirement]]
+req_id = "S-08"
+category = "strategy"
+description = "挂单做市与返佣（路线 C）"
+priority = "P1"
+weight = 6
+must_have = false
+evidence_terms = ['market[-_ ]?mak', 'rebate|reward', 'post[-_ ]?only|maker', 'spread']
+
+[[requirement]]
+req_id = "S-09"
+category = "strategy"
+description = "提前退出：止盈或结算前卖出（路线 B）"
+priority = "P1"
+weight = 5
+must_have = false
+evidence_terms = ['early[_ -]?exit|exit[_ ]?(?:early|strategy)', 'take[_ -]?profit', 'sell[_ ]?before|close[_ ]?position']
+
+[[requirement]]
+req_id = "S-10"
+category = "strategy"
+description = "配置与密钥管理：有配置模板，密钥不写在代码里"
+priority = "P1"
+weight = 4
+must_have = false
+evidence_terms = ['\.env\.example|\.env\.sample|env\.example|config\.example|example\.(?:toml|ya?ml|json)', 'dotenv|os\.environ|process\.env|std::env']
+
+[[requirement]]
+req_id = "S-11"
+category = "strategy"
+description = "日志与监控：结构化日志、指标或面板"
+priority = "P2"
+weight = 4
+must_have = false
+evidence_terms = ['logging|logger|winston|pino|loguru|tracing::', 'prometheus|grafana|metrics|dashboard|telegram|discord']
+
+[[requirement]]
+req_id = "S-12"
+category = "strategy"
+description = "自动化测试与持续集成"
+priority = "P2"
+weight = 4
+must_have = false
+evidence_terms = ['pytest|unittest|jest|vitest|mocha|cargo test|go test|#\[test\]', '\.github/workflows|\.gitlab-ci|circleci']
+
+# ---- 阶段 G 需求：数据获取类 ----
+[[requirement]]
+req_id = "D-01"
+category = "data"
+description = "取回钱包或市场的历史成交、活动"
+priority = "P0"
+weight = 10
+must_have = true
+evidence_terms = ['trades?\b', 'activity|order[_ ]?filled|OrderFilled', 'data-api\.polymarket\.com|subgraph|goldsky|polygonscan|etherscan']
+
+[[requirement]]
+req_id = "D-02"
+category = "data"
+description = "市场元数据：市场编号、条件编号、代币、结算结果"
+priority = "P0"
+weight = 8
+must_have = true
+evidence_terms = ['gamma[-_.]api|gamma api|get_markets|getMarkets', 'condition[_ ]?id|conditionId', 'token[_ ]?id|clobTokenIds']
+
+[[requirement]]
+req_id = "D-03"
+category = "data"
+description = "结构化存储：CSV、Parquet 或数据库"
+priority = "P0"
+weight = 8
+must_have = true
+evidence_terms = ['parquet|\.csv|to_csv|sqlite|postgres|duckdb|clickhouse|mongodb']
+
+[[requirement]]
+req_id = "D-04"
+category = "data"
+description = "订单簿或价格历史"
+priority = "P1"
+weight = 6
+must_have = false
+evidence_terms = ['order ?book', 'prices?[-_ ]?history|price history|candles?|ohlc']
+
+[[requirement]]
+req_id = "D-05"
+category = "data"
+description = "清洗与增量：去重、断点续传、增量更新"
+priority = "P1"
+weight = 6
+must_have = false
+evidence_terms = ['dedup|drop_duplicates|去重', 'checkpoint|resume|incremental|cursor|last[_ ]?(?:block|timestamp)']
+
+[[requirement]]
+req_id = "D-06"
+category = "data"
+description = "链上数据：事件日志或子图"
+priority = "P1"
+weight = 5
+must_have = false
+evidence_terms = ['subgraph|the graph|goldsky', 'eth_getLogs|get_logs|getLogs|web3|ethers|alloy', 'OrderFilled|TransferSingle']
+
+[[requirement]]
+req_id = "D-07"
+category = "data"
+description = "文档与示例：安装和使用说明"
+priority = "P2"
+weight = 4
+must_have = false
+evidence_terms = ['install|安装', 'usage|quick ?start|example|使用']
+
+[[requirement]]
+req_id = "D-08"
+category = "data"
+description = "自动化测试"
+priority = "P2"
+weight = 4
+must_have = false
+evidence_terms = ['pytest|unittest|jest|vitest|mocha|cargo test|go test|#\[test\]']

@@ -1,0 +1,97 @@
+"""本地存储：每个 Document 一份 JSON 和一份 Markdown，按编号去重，另有一份清单。
+
+同一编号只存一份：内容没变不重写；新内容不如已有的完整（例如已有 full，又来一份 partial）时保留已有的。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from .model import Document, now_iso
+from .render import to_markdown
+
+_RANK = {"full": 2, "partial": 1}
+
+
+@dataclass
+class SaveResult:
+    action: str               # created | updated | unchanged | kept_existing | recorded
+    doc_id: str
+    json_path: Path | None
+    md_path: Path | None
+
+
+def _safe_id(doc_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", doc_id)[:120]
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class Store:
+    def __init__(self, out_dir: str | os.PathLike):
+        self.root = Path(out_dir) / "store"
+        self.docs_dir = self.root / "docs"
+        self.manifest_path = self.root / "manifest.json"
+
+    # ---- 清单 ----
+    def manifest(self) -> dict:
+        if self.manifest_path.is_file():
+            return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        return {}
+
+    def _write_manifest(self, manifest: dict) -> None:
+        write_atomic(self.manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+
+    # ---- 读写 ----
+    def save(self, doc: Document) -> SaveResult:
+        manifest = self.manifest()
+        key = _safe_id(doc.doc_id)
+        prev = manifest.get(key)
+        json_path, md_path = self.docs_dir / f"{key}.json", self.docs_dir / f"{key}.md"
+        entry = {"url": doc.url, "status": doc.status, "adapter": doc.adapter, "completeness": doc.completeness,
+                 "source_type": doc.source_type, "content_hash": doc.content_hash(), "saved_at": now_iso(),
+                 "json": None, "md": None}
+        if doc.status != "ok":
+            # 不可用、不存在、不是帖子：只在清单里记一笔，不覆盖已保存的正文
+            if prev and prev.get("status") == "ok":
+                return SaveResult("kept_existing", key, self.root / prev["json"], self.root / prev["md"])
+            manifest[key] = entry
+            self._write_manifest(manifest)
+            return SaveResult("recorded", key, None, None)
+        if prev and prev.get("status") == "ok" and json_path.is_file():
+            if prev.get("content_hash") == entry["content_hash"]:
+                return SaveResult("unchanged", key, json_path, md_path)
+            if _RANK.get(prev.get("completeness"), 0) > _RANK.get(doc.completeness, 0):
+                return SaveResult("kept_existing", key, json_path, md_path)
+            action = "updated"
+        else:
+            action = "created"
+        write_atomic(json_path, doc.to_json())
+        write_atomic(md_path, to_markdown(doc))
+        entry["json"], entry["md"] = f"docs/{key}.json", f"docs/{key}.md"
+        manifest[key] = entry
+        self._write_manifest(manifest)
+        return SaveResult(action, key, json_path, md_path)
+
+    def load(self, doc_id: str) -> Document | None:
+        path = self.docs_dir / f"{_safe_id(doc_id)}.json"
+        if not path.is_file():
+            return None
+        return Document.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+    def iter_docs(self) -> Iterator[Document]:
+        for key, entry in sorted(self.manifest().items()):
+            if entry.get("status") == "ok" and entry.get("json"):
+                doc = self.load(key)
+                if doc is not None:
+                    yield doc

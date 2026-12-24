@@ -1,0 +1,25 @@
+# pm-info 配置示例。复制一份改名（例如 my.toml），只保留要改的键，然后：
+#   pm-info --config my.toml <命令>
+# 完整的默认值见包内的 src/pm_information/defaults/config.toml。
+
+[general]
+out_dir = "out"                 # 输出目录
+
+[x]
+default_timeframe = "5m"        # x search 默认查哪个周期的关键词：5m、15m 或 all
+max_cost_usd = 1.0              # 官方 API 的费用上限
+search_max_results = 20
+
+[x.keywords]
+"5m" = ["polymarket crypto 5min", "polymarket btc 5min"]
+
+[github]
+per_query = 30                  # 每个检索词取前多少个结果
+deep_top = 30                   # 初评前多少名再读源码
+key_strategy = 10               # 重点项目：策略类前 N 个
+key_data = 5                    # 重点项目：数据类前 N 个
+
+# 自己的规则文件（不写就用包内默认的 routes.toml 和 requirements.toml）
+# [files]
+# routes = "my_routes.toml"
+# requirements = "my_requirements.toml"
