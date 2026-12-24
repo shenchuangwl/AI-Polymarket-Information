@@ -10,7 +10,7 @@ from typing import Any, Mapping, MutableMapping
 
 from .log import register_secret
 
-SECRET_VARS = ("X_BEARER_TOKEN", "NOTION_TOKEN", "GITHUB_TOKEN")
+SECRET_VARS = ("X_BEARER_TOKEN", "NOTION_TOKEN", "GITHUB_TOKEN", "TWITTER_AUTH_TOKEN", "TWITTER_CT0")
 
 
 class ConfigError(Exception):

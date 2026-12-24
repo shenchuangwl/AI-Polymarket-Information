@@ -9,8 +9,9 @@ from urllib.parse import quote, quote_plus
 
 _SECRETS: set[str] = set()
 
-# 名字里带这些词的键，后面的值一律隐去（X_BEARER_TOKEN=…、"access_token": "…"、?key=… 等）
-_KEY = r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|mnemonic)[A-Za-z0-9_.-]*"
+# 名字里带这些词的键，后面的值一律隐去（X_BEARER_TOKEN=…、"access_token": "…"、?key=…、ct0=…、Cookie: … 等）
+_KEY = (r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|mnemonic|ct0|cookie|csrf)"
+        r"[A-Za-z0-9_.-]*")
 _PATTERNS = [
     (re.compile(r"(?i)(authorization\"?\s*[:=]\s*\"?(?:bearer|basic|token)\s+)[^\"\s,}]+"), r"\1***"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._%~+/=-]{8,}"), r"\1***"),
