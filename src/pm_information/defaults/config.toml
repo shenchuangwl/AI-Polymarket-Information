@@ -45,9 +45,9 @@ search_source = "auto"                # x search 的来源：auto | links | api 
 [x.cli]
 enabled = false                       # true 时，没有令牌、没给 --links 的 x search 会自动走这条途径
 backend = "auto"                      # auto | opencli | twitter-cli。auto：先问 agent-reach doctor，问不到就看本机装了哪个
-min_interval_seconds = 6              # 相邻两次调用的最小间隔；低于 2 按 2 算
-timeout_seconds = 120                 # 单次调用的超时
-max_calls_per_run = 30                # 一条命令最多调用多少次，超过就拒绝执行
+min_interval_seconds = 6              # 相邻两次调用的最小间隔（秒）；不能低于 2，写小了报配置错误
+timeout_seconds = 120                 # 单次调用的超时（秒），要大于 0
+max_calls_per_run = 30                # 一条命令最多调用多少次（正整数），超过就拒绝执行
 fallback_accounts = ["Polymarket"]    # 站内搜索不可用时改读这些公开账号的最近帖子，再在本地按关键词过滤
 fallback_limit = 20                   # 每个后备账号读最近多少条
 save = "matched"                      # 取回的帖子存不存进本地资料库：matched（命中的）| all | none

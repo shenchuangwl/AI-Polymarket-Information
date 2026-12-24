@@ -14,6 +14,7 @@ from typing import Iterable, Mapping
 from urllib.parse import urljoin, urlsplit
 
 from .http import Http
+from .log import redact
 from .model import Document, now_iso
 
 FIELDS = ["wallet", "source_url", "source_type", "author", "published_at", "context", "first_seen_at"]
@@ -148,7 +149,7 @@ def expand(http: Http, link: str) -> str | None:
     连不上抛 NetworkError，由调用方计数。不是短链接的一律拒绝（不拿任意地址去发请求）。"""
     parts = urlsplit(link)
     if parts.scheme != "https" or (parts.hostname or "").lower() not in SHORT_HOSTS:
-        raise ValueError(f"不是短链接：{link[:60]}")
+        raise ValueError(f"不是短链接：{redact(link)[:60]}")
     resp = http.request("GET", link, follow_redirects=False)
     if 300 <= resp.status_code < 400:
         target = resp.headers.get("Location") or ""

@@ -327,10 +327,12 @@ def test_calls_are_spaced_and_the_floor_is_two_seconds(clock):
         b.search("opencli", q, 5)
     assert clock.sleeps == [6.0, 6.0]                                        # 第一次调用前不等，最后一次调用后不等
     fast = type(clock)()
-    b = backend(tools, clock=fast, min_interval_seconds=0.5)
+    b = backend(tools, clock=fast, min_interval_seconds=2)
     for q in ("a", "b", "c"):
         b.search("opencli", q, 5)
     assert fast.sleeps == [2.0, 2.0] and b.gap == 2.0
+    with pytest.raises(config.ConfigError, match="min_interval_seconds"):     # 低于 2 秒是配置错误，不再悄悄按 2 秒执行
+        backend(tools, clock=type(clock)(), min_interval_seconds=0.5)
 
 
 def test_call_limit_is_checked_before_a_run_and_enforced_during_it():

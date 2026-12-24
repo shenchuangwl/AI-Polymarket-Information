@@ -9,7 +9,8 @@ from urllib.parse import quote, quote_plus
 
 _SECRETS: set[str] = set()
 
-# 名字里带这些词的键，后面的值一律隐去（X_BEARER_TOKEN=…、"access_token": "…"、?key=…、ct0=…、Cookie: … 等）
+# 名字里带这些词的键，后面的值一律隐去（X_BEARER_TOKEN=…、"access_token": "…"、?key=…、ct0=…、Cookie: … 等）。
+# 键和值带不带引号、带单引号还是双引号都认：JSON、Python 字典的写法（'x-csrf-token': '…'）、shell 的 KEY="…"
 _KEY = (r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|mnemonic|ct0|cookie|csrf)"
         r"[A-Za-z0-9_.-]*")
 _PATTERNS = [
@@ -19,8 +20,9 @@ _PATTERNS = [
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}"), "***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "***"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "***"),
-    (re.compile(r"(?i)(\"" + _KEY + r"\"\s*:\s*\")[^\"]+"), r"\1***"),                 # JSON："token": "…"
-    (re.compile(r"(?i)((?<![A-Za-z0-9])" + _KEY + r"\s*[=:]\s*)(?!\*\*\*)[^&\s\"',}]+"), r"\1***"),   # KEY=… / KEY: …
+    (re.compile(r"(?i)([\"']?(?<![A-Za-z0-9])" + _KEY + r"[\"']?\s*[=:]\s*\")[^\"]+"), r"\1***"),     # "token": "…"、KEY="…"
+    (re.compile(r"(?i)([\"']?(?<![A-Za-z0-9])" + _KEY + r"[\"']?\s*[=:]\s*')[^']+"), r"\1***"),       # 'token': '…'、KEY='…'
+    (re.compile(r"(?i)((?<![A-Za-z0-9])" + _KEY + r"[\"']?\s*[=:]\s*)(?!\*\*\*)[^&\s\"',}]+"), r"\1***"),   # KEY=… / KEY: …
     (re.compile(r"(?i)([?&]key=)[^&\s\"']+"), r"\1***"),
     (re.compile(r"(?i)(\"?(?:authorization|x-api-key)\"?\s*[:=]\s*\"?)(?!\*\*\*|bearer |basic |token )[^\"\s,}]+"),
      r"\1***"),

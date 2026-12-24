@@ -3,6 +3,7 @@
 
 - 只读：能发出的命令只有 COMMANDS 表里的几种，表外的在启动进程之前就被拦下。
 - 登录信息只放进 twitter-cli 子进程的环境，不进命令行、不写文件、不写回本进程的环境。
+  启动第三方工具时，名字看起来像密钥的环境变量（含 TOKEN、SECRET、PASSWORD 等）一律不传。
 - 工具的标准错误和原始输出不转发、不记日志、不落盘；账号自己的资料（twitter status 的 user）读到就丢。
 - 不重试、不并发；相邻两次调用之间有间隔；一条命令的调用次数有上限。
 
@@ -14,11 +15,13 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -31,7 +34,7 @@ from ..log import get_logger, redact, register_secret
 from ..model import Block, Document, Span, now_iso
 from .oembed import status_doc
 from .saved_html import orig_image_url
-from .urls import XUrl, post_url
+from .urls import XUrl, is_article_url, post_url
 
 log = get_logger()
 AGENT_REACH_CONFIG = Path.home() / ".agent-reach" / "config.yaml"
@@ -39,6 +42,8 @@ TOOLS = {"opencli": "opencli", "twitter-cli": "twitter", "agent-reach": "agent-r
 BACKENDS = ("opencli", "twitter-cli")
 COOKIE_VARS = {"twitter_auth_token": "TWITTER_AUTH_TOKEN", "twitter_ct0": "TWITTER_CT0"}   # 文件里的键 → 环境变量
 STRIPPED_VARS = ("X_BEARER_TOKEN", "NOTION_TOKEN", "NOTION_PARENT_ID", "GITHUB_TOKEN", "GH_TOKEN")
+# 名字里带这些词的环境变量（不分大小写）也不传给第三方工具：.env 里别的项目的密钥、云服务的凭据等
+SENSITIVE_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|COOKIE|CREDENTIAL|API_KEY|APIKEY|PRIVATE_KEY", re.I)
 THREAD_LIMIT = 20                                          # 读单条帖子时让 opencli 带回多少条（原帖在其中，按编号挑）
 MIN_GAP = 2.0
 PROBE_TIMEOUT = 60.0
@@ -148,14 +153,14 @@ def default_which(name: str) -> str | None:
 def clean_handle(user: object) -> str:
     name = str(user or "").strip().lstrip("@")
     if not _HANDLE.fullmatch(name):
-        raise InvalidArgument(f"账号名不合规：{str(user)[:40]!r}（只能是 1–15 位字母、数字或下划线）")
+        raise InvalidArgument(f"账号名不合规：{redact(str(user))[:40]!r}（只能是 1–15 位字母、数字或下划线）")
     return name
 
 
 def clean_post_id(post_id: object) -> str:
     pid = str(post_id or "")
     if not _POST_ID.fullmatch(pid):
-        raise InvalidArgument(f"帖子编号不合规：{pid[:40]!r}（应该是 5–25 位数字）")
+        raise InvalidArgument(f"帖子编号不合规：{redact(pid)[:40]!r}（应该是 5–25 位数字）")
     return pid
 
 
@@ -164,9 +169,9 @@ def clean_query(query: object) -> str:
     if not q:
         raise InvalidArgument("检索词是空的")
     if q.startswith("-"):
-        raise InvalidArgument(f"检索词不能以 - 开头（会被工具当成选项）：{q[:40]!r}")
-    if "\n" in q or "\r" in q or "\x00" in q:
-        raise InvalidArgument("检索词里不能有换行或 NUL")
+        raise InvalidArgument(f"检索词不能以 - 开头（会被工具当成选项）：{redact(q)[:40]!r}")
+    if any(unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029" for ch in q):
+        raise InvalidArgument("检索词里不能有控制字符（换行、制表符、ESC、NUL 等）和 Unicode 的行、段分隔符")
     if len(q) > 500:
         raise InvalidArgument(f"检索词太长（{len(q)} 个字符，最多 500）")
     return q
@@ -176,7 +181,7 @@ def clamp_count(count: object) -> str:
     try:
         n = int(count)                                    # type: ignore[call-overload]
     except (TypeError, ValueError) as exc:
-        raise InvalidArgument(f"条数不是整数：{str(count)[:20]!r}") from exc
+        raise InvalidArgument(f"条数不是整数：{redact(str(count))[:20]!r}") from exc
     return str(max(1, min(n, 100)))
 
 
@@ -204,7 +209,7 @@ def verify_argv(argv: list[str]) -> tuple[str, str]:
     sub = argv[index] if tool and len(argv) > index else None
     template = COMMANDS.get((tool, sub)) if tool and sub else None           # type: ignore[arg-type]
     if template is None or len(argv) != len(template) + 1:
-        raise ReadOnlyViolation(f"不允许的命令：{' '.join(argv[:3])[:60]}（不在只读白名单里）")
+        raise ReadOnlyViolation(f"不允许的命令：{redact(' '.join(argv[:3]))[:60]}（不在只读白名单里）")
     for part, value in zip(template, argv[1:]):
         try:
             ok = _CLEAN[part](value) == value if part in _CLEAN else part == value
@@ -220,7 +225,7 @@ def normalize_backend(value: object) -> str:
     key = re.sub(r"[^a-z0-9]", "", str(value or "auto").lower())
     known = {"auto": "auto", "opencli": "opencli", "twittercli": "twitter-cli", "twitter": "twitter-cli"}
     if key not in known:
-        raise config_mod.ConfigError(f"x.cli.backend 的取值不认识：{str(value)[:40]!r}（可用：auto、opencli、twitter-cli）")
+        raise config_mod.ConfigError(f"x.cli.backend 的取值不认识：{redact(str(value))[:40]!r}（可用：auto、opencli、twitter-cli）")
     return known[key]
 
 
@@ -272,8 +277,11 @@ def load_cookies(environ: Mapping[str, str], path: str | Path | None, allow_file
 
 
 def child_env(environ: Mapping[str, str], tool: str, cookies: Mapping[str, str] | None = None) -> dict[str, str]:
-    """子进程的环境：去掉本项目的其他令牌；X 登录信息只给 twitter-cli。"""
-    env = {k: v for k, v in environ.items() if k not in STRIPPED_VARS and k not in COOKIE_VARS.values()}
+    """子进程的环境：去掉本项目的其他令牌，以及名字看起来像密钥的变量；X 登录信息只给 twitter-cli。
+
+    不做成“只给需要的”白名单：真实的工具要靠 HOME、PATH、代理、XDG、Node 相关的变量才能运行，漏一个就坏。"""
+    env = {k: v for k, v in environ.items()
+           if k not in STRIPPED_VARS and k not in COOKIE_VARS.values() and not SENSITIVE_NAME.search(k)}
     env["NO_COLOR"] = "1"
     if tool == "twitter-cli" and cookies:
         env.update(cookies)
@@ -298,28 +306,51 @@ def _load_json(stdout: str) -> Any:
     raise ValueError("no json")
 
 
-def _has(text: str, *codes: str) -> bool:
-    return any(re.search(rf"(?:http|error|status|code)\W{{0,3}}{c}\b|\({c}\)", text) for c in codes)
+_STATUS_CODE = re.compile(r"(?:https?|status|error|err|code)?[\s_:#-]*([1-5]\d\d)")
+# 登录的账号自己被封禁、锁定或受限（X 的原话里有 “your account …” 或 “denied by access control”）：是登录问题，不是帖子不可见
+_OWN_ACCOUNT = re.compile(r"your account\b.{0,80}?(?:suspended|locked|restricted|disabled)|denied by access control")
+_POST_GONE = re.compile(r"\b(?:tweet|post|article)s? (?:(?:was|is|has been|could) )?(?:not (?:be )?found|deleted|removed)"
+                        r"|\b(?:tweet|post|article) does(?: not|n't) exist")
+
+
+def _status_of(code: str) -> str:
+    """错误代码本身就是状态码（429、HTTP_429、status-503……）时取出那三位数；别的写法返回空。"""
+    m = _STATUS_CODE.fullmatch(code.strip().lower())
+    return m.group(1) if m else ""
+
+
+def _has(text: str, *codes: str, status: str = "") -> bool:
+    return any(re.fullmatch(c, status) or re.search(rf"(?:http|error|status|code)[\W_]{{0,3}}{c}\b|\({c}\)", text)
+               for c in codes)
 
 
 def _classify(tool: str, sub: str, code: str, message: str) -> Exception:
-    """把工具报告的错误分到我们自己的几类里。错误文字只带：我们的说明、错误代码、截短并脱敏的消息。"""
+    """把工具报告的错误分到我们自己的几类里。错误文字只带：我们的说明、错误代码、脱敏之后再截短的消息。
+
+    先脱敏再截短：反过来的话，被截断的密钥不再等于登记过的值，前半截会漏出来。"""
+    code, message = str(code or ""), str(message or "")
     low = f"{code} {message}".lower()
-    shown = redact(" ".join(str(message).split())[:200])
-    detail = f"{tool} {sub} 报告 {redact(str(code)[:40]) or '错误'}" + (f"：{shown}" if shown else "")
+    status = _status_of(code)
+    shown = redact(" ".join(message.split()))[:200]
+    detail = f"{tool} {sub} 报告 {redact(code)[:40] or '错误'}" + (f"：{shown}" if shown else "")
     reading = sub in READ_SUB.values() or sub == "article"
-    if _has(low, "429") or re.search(r"rate.?limit|too many requests", low):
+    if _has(low, "429", status=status) or re.search(r"rate.?limit|too many requests", low):
         return BackendUnavailable(f"被限流了，已停止（不重试、不换工具）。{detail}")
+    if _OWN_ACCOUNT.search(low):
+        return BackendNotLoggedIn(f"{tool} 报告登录的账号被封禁、锁定或受限，读不了内容。{detail}")
     if reading and re.search(r"protected|not authorized to view|suspended|withheld", low):
         return PostMissing("unavailable", f"{tool} 报告这条帖子受保护或不可见")
-    if _has(low, "401", "403") or re.search(r"not.?logged|log ?in|authenticat|unauthori[sz]ed|forbidden|credential|登录", low):
+    if _has(low, "401", "403", status=status) or re.search(
+            r"not.?logged|log ?in|authenticat|unauthori[sz]ed|forbidden|credential|登录", low):
         return BackendNotLoggedIn(f"{tool} 没有登录或会话已失效。{detail}")
-    not_found = "not_found" in low or "not found" in low or _has(low, "404")
-    if reading and not_found:
+    # “不存在”只认明确的说法：错误代码就是 not_found，或状态码 404。消息里碰巧有 “not found”（找不到浏览器、找不到命令）不算
+    explicit = re.sub(r"[\s_-]", "", code.lower()) == "notfound" or _has(low, "404", status=status)
+    if reading and (explicit or _POST_GONE.search(low)):
         return PostMissing("not_found", f"{tool} 报告帖子不存在或已删除")
-    if sub == "search" and not_found:
+    if sub == "search" and explicit:
         return SearchUnsupported(f"{tool} 的站内搜索不可用（返回 404）")
-    if _has(low, r"5\d\d") or re.search(r"network|timed? ?out|timeout|connection|econn|enotfound|unavailable", low):
+    if _has(low, r"5\d\d", status=status) or re.search(
+            r"network|timed? ?out|timeout|connection|econn|enotfound|unavailable", low):
         return BackendUnavailable(f"工具报告网络或服务端错误。{detail}")
     return BackendError(detail)
 
@@ -340,13 +371,22 @@ def _classify_text(tool: str, sub: str, done: Completed) -> Exception:
                         "可能是工具升级后改了输出")
 
 
+def _exit_error(tool: str, sub: str, done: Completed) -> Exception:
+    """退出码不是 0，标准输出却像一次成功的结果（例如一个空列表）：不采用。
+    标准错误只用来分出“未登录”和“限流”（限流必须让整次运行停下），内容不带出来。"""
+    exc = _classify_text(tool, sub, Completed(done.returncode, "", done.stderr))
+    if type(exc) is not BackendError:
+        return exc
+    return BackendError(f"{tool} {sub} 以退出码 {done.returncode} 结束，标准输出里却没有错误说明：这次的结果不可信，没有采用")
+
+
 def parse_output(tool: str, sub: str, done: Completed) -> list[dict]:
-    """只解析标准输出。空列表是“0 条”；非 JSON、形状不对一律是错误，绝不当成空结果。"""
+    """只解析标准输出。空列表是“0 条”；非 JSON、形状不对、退出码不是 0 一律是错误，绝不当成空结果。"""
     try:
         data = _load_json(done.stdout)
     except ValueError:
         raise _classify_text(tool, sub, done) from None
-    if tool == "agent-reach":
+    if tool == "agent-reach":                              # 只取两个字段，问不到也不算错：这里不看退出码
         tw = data.get("twitter") if isinstance(data, dict) else None
         if not isinstance(tw, dict):
             raise BackendError("agent-reach doctor 的输出格式不认识")
@@ -354,10 +394,12 @@ def parse_output(tool: str, sub: str, done: Completed) -> list[dict]:
     if isinstance(data, dict) and data.get("ok") is False:
         err = data.get("error") if isinstance(data.get("error"), dict) else {}
         raise _classify(tool, sub, str(err.get("code") or ""), str(err.get("message") or ""))
+    if tool == "opencli" and isinstance(data, dict) and isinstance(data.get("error"), (str, dict)):
+        err = data["error"] if isinstance(data["error"], dict) else {"message": data["error"]}
+        raise _classify(tool, sub, str(err.get("code") or ""), str(err.get("message") or ""))
+    if done.returncode != 0:                               # 没有错误对象可看，但工具自己说失败了
+        raise _exit_error(tool, sub, done)
     if tool == "opencli":
-        if isinstance(data, dict) and isinstance(data.get("error"), (str, dict)):
-            err = data["error"] if isinstance(data["error"], dict) else {"message": data["error"]}
-            raise _classify(tool, sub, str(err.get("code") or ""), str(err.get("message") or ""))
         if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
             raise BackendError(f"opencli {sub} 的输出格式不认识（应该是对象的列表）。可能是工具升级后改了输出")
         return data
@@ -486,7 +528,7 @@ def _listing_flags(doc: Document, text: str) -> None:
     """列表命令取回的一律 partial：列表不保证长文正文、线程后续和媒体齐全。"""
     doc.completeness = "partial"
     doc.flags.append("cli_listing")
-    if _TCO_ONLY.fullmatch(text or ""):
+    if _TCO_ONLY.fullmatch(text or "") and not doc.media():       # 有媒体时，那个短链接指的是媒体，不是长文
         doc.flags.append("article_link_only")
     if str(text or "").rstrip().endswith(("…", "...")):
         doc.flags.append("text_may_be_truncated")
@@ -507,7 +549,10 @@ def _opencli_doc(raw: Mapping, tool: str, sub: str, child: bool = False) -> Docu
     _add_media(doc, [(u, posters[i] if i < len(posters) else None, None) for i, u in enumerate(urls)])
     quoted = raw.get("quoted_tweet")
     if isinstance(quoted, Mapping) and str(quoted.get("id") or "").strip() and not child:
-        doc.blocks.append(Block("embedded_post", child=_opencli_doc(quoted, tool, sub, child=True)))
+        if _POST_ID.fullmatch(str(quoted.get("id")).strip()):
+            doc.blocks.append(Block("embedded_post", child=_opencli_doc(quoted, tool, sub, child=True)))
+        else:                                              # 编号会变成子文档的编号和地址：不是纯数字的不要
+            doc.warnings.append("引用帖的编号不是数字，没有保存这条引用（见原帖）")
     if not child:
         doc.fetched_at = now_iso()
         doc.extra = {"backend": tool, "command": sub}
@@ -543,14 +588,29 @@ def _metrics(raw: Mapping, tool: str) -> dict[str, int | None]:
     return {k: _int(src.get(k)) for k in METRIC_KEYS}
 
 
+# 字段的形状和预期不一样时会抛出的几种异常（列表里放了对象、数字大得转不了、该是对象的地方是别的东西）
+SHAPE_ERRORS = (TypeError, ValueError, OverflowError, LookupError, AttributeError)
+
+
+def _convert(tool: str, sub: str, raw: Mapping) -> Document:
+    """一条原始条目 → Document。字段形状不认识时统一报“格式不认识”，不让别的异常漏出去。"""
+    try:
+        return _twitter_doc(raw, tool, sub) if tool == "twitter-cli" else _opencli_doc(raw, tool, sub)
+    except SHAPE_ERRORS as exc:
+        raise BackendError(f"{tool} {sub} 返回的条目格式不认识（{type(exc).__name__}）。可能是工具升级后改了输出") from None
+
+
 def to_item(tool: str, sub: str, raw: Mapping) -> Item | None:
-    """一条列表条目 → Item。缺编号或正文的返回 None。"""
-    pid, text = str(raw.get("id") or "").strip(), raw.get("text")
-    if not _POST_ID.fullmatch(pid) or not isinstance(text, str) or not text.strip():
+    """一条列表条目 → Item。缺编号或正文、字段形状不认识的返回 None（由调用方计入 items_invalid）。"""
+    try:
+        pid, text = str(raw.get("id") or "").strip(), raw.get("text")
+        if not _POST_ID.fullmatch(pid) or not isinstance(text, str) or not text.strip():
+            return None
+        doc = _convert(tool, sub, raw)
+        _listing_flags(doc, text)
+        return Item(doc, _metrics(raw, tool), f"cli:{tool}:{sub}")
+    except (BackendError, *SHAPE_ERRORS):
         return None
-    doc = _twitter_doc(raw, tool, sub) if tool == "twitter-cli" else _opencli_doc(raw, tool, sub)
-    _listing_flags(doc, text)
-    return Item(doc, _metrics(raw, tool), f"cli:{tool}:{sub}")
 
 
 def is_retweet(tool: str, raw: Mapping) -> bool:
@@ -560,6 +620,19 @@ def is_retweet(tool: str, raw: Mapping) -> bool:
 
 # ---------------------------------------------------------------- 后端
 
+def _number(xc: Mapping, key: str, default: float, *, at_least: float | None = None, above: float | None = None,
+            whole: bool = False) -> float:
+    """[x.cli] 里的数值：必须是有限的数，并且在合理范围里。nan 能通过类型检查，但会让间隔和上限完全失效。"""
+    value = xc.get(key, default)
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    ok = ok and (not whole or isinstance(value, int))
+    ok = ok and (at_least is None or value >= at_least) and (above is None or value > above)
+    if not ok:
+        want = "正整数" if whole else f"不小于 {at_least:g} 的数" if at_least is not None else f"大于 {above:g} 的数"
+        raise config_mod.ConfigError(f"x.cli.{key} 要写成{want}，现在是 {redact(repr(value))[:40]}")
+    return value
+
+
 class CliBackend:
     """选工具、拼命令、执行、解析。全程串行；任何失败都不自动重试。"""
 
@@ -568,10 +641,9 @@ class CliBackend:
                  environ: Mapping[str, str] | None = None, agent_reach_path: str | Path | None = None):
         xc = config_mod.get(cfg, "x.cli", {}) or {}
         self.want = normalize_backend(xc.get("backend", "auto"))
-        self.gap = max(float(xc.get("min_interval_seconds", 6)), MIN_GAP)
-        self.gap_raised = float(xc.get("min_interval_seconds", 6)) < MIN_GAP
-        self.timeout = float(xc.get("timeout_seconds", 120))
-        self.max_calls = int(xc.get("max_calls_per_run", 30))
+        self.gap = float(_number(xc, "min_interval_seconds", 6, at_least=MIN_GAP))
+        self.timeout = float(_number(xc, "timeout_seconds", 120, above=0))
+        self.max_calls = int(_number(xc, "max_calls_per_run", 30, above=0, whole=True))
         self._runner = runner
         self._which = which
         self._sleep = sleep if sleep is not None else time.sleep
@@ -672,19 +744,20 @@ class CliBackend:
     # ---- 读取 ----
     def _items(self, tool: str, sub: str, raws: list[dict]) -> list[Item]:
         items: list[Item] = []
-        bad = 0
+        bad = retweets = 0
         for raw in raws:
             if is_retweet(tool, raw):
-                self.stats["retweets_skipped"] += 1
+                retweets += 1
                 continue
             item = to_item(tool, sub, raw)
             if item is None:
                 bad += 1
             else:
                 items.append(item)
+        self.stats["retweets_skipped"] += retweets
         self.stats["items_invalid"] += bad
-        if bad and bad == len(raws):
-            raise BackendError(f"{tool} {sub} 返回的 {bad} 条结果都缺少编号或正文：输出格式可能变了")
+        if bad and bad == len(raws) - retweets:            # 转推不算在内：1 条转推加几条看不懂的，也是“全都看不懂”
+            raise BackendError(f"{tool} {sub} 返回的 {bad} 条结果都缺少编号或正文，或者字段的格式不认识：输出格式可能变了")
         return items
 
     def search(self, tool: str, query: str, limit: int) -> list[Item]:
@@ -700,7 +773,7 @@ class CliBackend:
         tool = self.order()[0]
         pid = clean_post_id(xurl.post_id)
         sub = READ_SUB[tool]
-        wants_article = "/article/" in (xurl.original or "")     # 给的就是长文地址：不靠正文的样子来猜
+        wants_article = is_article_url(xurl.original)      # 给的就是长文地址：不靠正文的样子来猜
         self.plan(2)                                       # 最多两次：帖子本身，加可能的长文
         missing: Document | None = None
         try:
@@ -711,75 +784,94 @@ class CliBackend:
             return status_doc(xurl, "error", f"工具出错：{exc}", adapter="cli")
         raw = next((r for r in raws if str(r.get("id") or "").strip() == pid), None)
         if raw is None:
-            alone = self._article_alone(xurl, tool, pid) if wants_article else None
+            alone, failure = self._article_alone(xurl, tool, pid) if wants_article else (None, "")
             if alone is not None:
                 return alone
-            if missing is not None:
-                return missing
-            if not raws:
-                return status_doc(xurl, "not_found", f"{tool} 没有返回这条帖子：可能不存在、已删除或受保护", adapter="cli")
-            return status_doc(xurl, "error", f"{tool} 返回的不是这条帖子（编号对不上），没有保存", adapter="cli")
+            if missing is None and not raws:
+                missing = status_doc(xurl, "not_found", f"{tool} 没有返回这条帖子：可能不存在、已删除或受保护", adapter="cli")
+            elif missing is None:
+                missing = status_doc(xurl, "error", f"{tool} 返回的不是这条帖子（编号对不上），没有保存", adapter="cli")
+            if failure:
+                missing.warnings.append(f"读长文正文时工具出错：{failure}")
+            return missing
         text = str(raw.get("text") or "")
-        doc = _twitter_doc(raw, tool, sub) if tool == "twitter-cli" else _opencli_doc(raw, tool, sub)
+        try:
+            doc = _convert(tool, sub, raw)
+        except BackendError as exc:
+            return status_doc(xurl, "error", f"工具出错：{exc}", adapter="cli")
         if doc.author_handle is None and xurl.user and xurl.user != "i":
             doc.author_handle, doc.url = xurl.user, xurl.canonical
         if thread:
             doc.warnings.append("--thread 在 cli 适配器下暂不支持：只保存了这一条")
-        has_media = any(b.type in ("image", "video", "gif") for b in doc.blocks)
+        has_media = bool(doc.media())
         link_only = bool(_TCO_ONLY.fullmatch(text)) and not has_media     # 有媒体时，那个短链接指的是媒体
-        points_to_article = any("/article/" in str(u) for u in _list(raw.get("urls")))
-        if raw.get("articleText") or raw.get("articleTitle") or points_to_article or link_only or wants_article:
-            title, body = self._article(tool, pid, raw)
+        is_article = wants_article or bool(raw.get("articleText") or raw.get("articleTitle"))     # 确定是长文
+        points_to_article = any(is_article_url(u) for u in _list(raw.get("urls")))                # 可能是，也可能只是提到别人的长文
+        unconfirmed = False
+        if is_article or points_to_article or link_only:
+            title, body, failure = self._article(tool, pid, raw)
             if body:
-                media = [b for b in doc.blocks if b.type in ("image", "video", "gif")]
+                media = doc.media()
                 doc.source_type, doc.title = "x_article", title
                 doc.blocks = _paragraphs(body) + media
                 doc.completeness = "full"
                 doc.flags.append("order_unverified")       # 工具给的是纯文字：图文的先后顺序不知道，媒体统一放在文字之后
                 doc.extra = {**doc.extra, "command": f"{sub}+article"}
                 return doc
-            if link_only:
+            if failure:                                    # 被吞掉的工具错误要留下来：它和“这不是长文”是两回事
+                doc.warnings.append(f"读长文正文时工具出错：{failure}")
+            if link_only or is_article:
                 doc.completeness = "partial"
                 doc.flags.append("article_link_only")
-                doc.warnings.append("这是长文（Article）或纯链接帖，工具没有取到长文正文：只保存了短链接。"
-                                    "要完整内容，请在浏览器里打开帖子另存为 .mhtml，再用 --html 交给本工具")
+                doc.warnings.append(("这是长文（Article）或纯链接帖，工具没有取到长文正文：只保存了短链接。" if link_only else
+                                     "这是长文（Article），工具没有取到长文正文：只保存了帖子本身的文字。")
+                                    + "要完整内容，请在浏览器里打开帖子另存为 .mhtml，再用 --html 交给本工具")
                 return doc
-            doc.warnings.append("帖子里的链接指向一篇长文，没有取到它的正文：只保存了帖子本身")
+            unconfirmed = bool(failure)
+            doc.warnings.append("帖子里的链接指向一篇长文，没有读到它的正文：这条帖子是不是长文没有确认，按不完整（partial）保存"
+                                if failure else "帖子里的链接指向一篇长文，没有取到它的正文：只保存了帖子本身")
         truncated = text.rstrip().endswith(("…", "..."))
-        doc.completeness = "full" if ((text.strip() or has_media) and not truncated) else "partial"
+        doc.completeness = "full" if ((text.strip() or has_media) and not truncated and not unconfirmed) else "partial"
         if truncated:
             doc.flags.append("text_may_be_truncated")
         if not text.strip() and not has_media:
             doc.warnings.append("工具没有返回正文")
         return doc
 
-    def _article_alone(self, xurl: XUrl, tool: str, pid: str) -> Document | None:
-        """帖子本身没读到、长文读到了：只凭长文建一份文档。发布时间和媒体都没有，所以标 partial。"""
-        title, body = self._article(tool, pid, {})
+    def _article_alone(self, xurl: XUrl, tool: str, pid: str) -> tuple[Document | None, str]:
+        """帖子本身没读到、长文读到了：只凭长文建一份文档。发布时间和媒体都没有，所以标 partial。
+        返回（文档，读长文时的工具错误）；长文也没读到时文档是 None。"""
+        title, body, failure = self._article(tool, pid, {})
         if not body:
-            return None
+            return None, failure
         doc = Document(doc_id=pid, source_type="x_article", url=xurl.canonical, adapter="cli", completeness="partial",
                        title=title, author_handle=xurl.user if xurl.user and xurl.user != "i" else None,
                        fetched_at=now_iso(), blocks=_paragraphs(body), extra={"backend": tool, "command": "article"})
         doc.flags.append("order_unverified")
         doc.warnings.append("工具没有返回帖子本身：发布时间和媒体缺失，只保存了长文的标题和正文")
-        return doc
+        return doc, ""
 
-    def _article(self, tool: str, pid: str, raw: Mapping) -> tuple[str | None, str | None]:
-        """长文的（标题，正文）。条目里已经带着就直接用，否则再调用一次；取不到时正文是 None，不算出错。"""
+    def _article(self, tool: str, pid: str, raw: Mapping) -> tuple[str | None, str | None, str]:
+        """长文的（标题，正文，工具错误）。条目里已经带着就直接用，否则再调用一次；取不到时正文是 None。
+
+        第三项只在工具出错（输出看不懂、退出码不对、别的错误）时有内容。工具明确说“没有这篇长文”
+        或“看不了”不算出错，是空字符串：调用方据此区分“这不是长文”和“没读成”。限流、超时、未登录照常往外抛。"""
         title, body = raw.get("articleTitle"), raw.get("articleText")
         if not (isinstance(body, str) and body.strip()):
             try:
                 got = self.call(tool, "article", post_id=pid)
-            except (PostMissing, BackendError, SearchUnsupported) as exc:
+            except (PostMissing, SearchUnsupported) as exc:
+                log.debug("没有这篇长文：%s", exc)
+                return None, None, ""
+            except BackendError as exc:
                 log.debug("读长文失败：%s", exc)
-                return None, None
+                return None, None, redact(str(exc))
             first = got[0] if got else {}
             title = first.get("title") or first.get("articleTitle")
             body = first.get("content") or first.get("articleText")
         if not (isinstance(body, str) and body.strip()):
-            return None, None
-        return (str(title).strip() or None) if title else None, body
+            return None, None, ""
+        return (str(title).strip() or None) if title else None, body, ""
 
     # ---- doctor ----
     def doctor(self) -> tuple[str, str]:

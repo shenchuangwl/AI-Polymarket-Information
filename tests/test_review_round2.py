@@ -1,0 +1,492 @@
+"""第二轮独立审查的回归测试，按审查条目的编号排列。除了注明“钉住已有行为”的几处，每个测试在修复前都会失败。
+
+全部离线：第三方工具是假的执行器，网络是 httpx.MockTransport；登录信息之类的值都是用乘法拼出来的假值。
+"""
+
+import csv
+import io
+import json
+import os
+import subprocess
+import sys
+
+import httpx
+import pytest
+
+import test_cli as TC
+from fixtures import xcli as X
+from pm_information import cli, config
+from pm_information.log import redact, register_secret
+from pm_information.x import cli_backend as cb
+from pm_information.x import urls as xurls
+from pm_information.x.urls import parse_x_url
+
+REAL_RUNNER = cb.default_runner                            # 收集测试时取到的是原来的函数；conftest 的保险只在测试期间换掉模块属性
+CFG = config.load_config()
+PID, PID2, PID3 = "1900000000000000101", "1900000000000000102", "1900000000000000103"
+URL = f"https://x.com/sample_user/status/{PID}"
+ARTICLE_URL = f"https://x.com/sample_user/article/{PID}"
+FAKE_AUTH = "a1b2c3d4e5" * 4                               # 假的登录信息：用乘法拼出来，文件里没有完整的值
+FAKE_CT0 = "0f1e2d3c4b" * 16
+COOKIE_ENV = {"TWITTER_AUTH_TOKEN": FAKE_AUTH, "TWITTER_CT0": FAKE_CT0}
+HIT = "Polymarket BTC 5min bot results"
+
+
+def backend(tools: X.FakeTools, clock=None, environ=None, **xcli) -> cb.CliBackend:
+    cfg = {**CFG, "x": {**CFG["x"], "cli": {**CFG["x"]["cli"], **xcli}}}
+    kw = {"sleep": clock.sleep, "clock": clock.clock} if clock is not None else {"sleep": lambda s: None}
+    return cb.CliBackend(cfg, runner=tools, which=tools.which, environ={} if environ is None else environ, **kw)
+
+
+def run(args, tmp_path, capsys, tools=None, cfg: str | None = None, transport=TC.world, sleep=None):
+    extra = []
+    if cfg is not None:
+        f = tmp_path / "local.toml"
+        f.write_text(cfg, encoding="utf-8")
+        extra = ["--config", str(f)]
+    kw = {"runner": tools, "which": tools.which} if tools is not None else {}
+    code = cli.main(["--out-dir", str(tmp_path / "out"), *extra, *args], transport=httpx.MockTransport(transport),
+                    sleep=sleep or (lambda seconds: None), **kw)
+    return code, capsys.readouterr()
+
+
+def with_cookies(monkeypatch) -> None:
+    monkeypatch.setenv("TWITTER_AUTH_TOKEN", FAKE_AUTH)
+    monkeypatch.setenv("TWITTER_CT0", FAKE_CT0)
+
+
+def files_under(path) -> str:
+    return "".join(p.read_text(encoding="utf-8", errors="replace") for p in path.rglob("*") if p.is_file())
+
+
+def read_csv(path) -> list[dict]:
+    return list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
+
+
+# ---------------------------------------------------------------- 2 给的是长文地址、长文没读到
+
+def test_article_address_without_its_body_is_partial_and_keeps_the_tool_error(tmp_path, capsys):
+    """帖子读到了（一句导语），读长文时工具输出看不懂：不能标成 full 的普通帖，被吞掉的错误要写进告警。"""
+    tools = X.FakeTools(installed=("opencli",)).on(
+        "opencli", "thread", X.out([X.oc_post(PID, "A teaser sentence for the long read", url=URL)])) \
+        .on("opencli", "article", X.Completed(0, "<html>format changed</html>", ""))
+    doc = backend(tools).fetch_post(parse_x_url(ARTICLE_URL))
+    assert (doc.status, doc.completeness) == ("ok", "partial") and "article_link_only" in doc.flags
+    assert any("工具出错" in w and "格式不认识" in w for w in doc.warnings)
+    assert any("--html" in w for w in doc.warnings)
+    code, out = run(["x", "save", ARTICLE_URL, "--adapter", "cli"], tmp_path, capsys, tools)
+    assert code == 0 and "完整度：partial" in out.out and "工具出错" in out.out
+    saved = json.loads((tmp_path / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
+    assert saved["completeness"] == "partial" and "article_link_only" in saved["flags"]
+
+
+def test_not_an_article_and_a_tool_error_are_told_apart():
+    """帖子里的链接指向一篇长文：工具明确说“没有这篇长文”时照普通帖保存；工具出错时不知道是不是长文，不能标 full。"""
+    post = X.tw_post(PID, "Worth reading, a long piece https://t.co/AbCdEf1234",
+                     urls=[f"https://x.com/other_user/article/{PID2}"])
+    tools = X.FakeTools(installed=("twitter",)).on("twitter", "tweet", X.tw_ok([post])).on(
+        "twitter", "article", X.tw_err("not_found", "Twitter API error (HTTP 404): not an article"))
+    doc = backend(tools, environ=dict(COOKIE_ENV)).fetch_post(parse_x_url(URL))
+    assert doc.completeness == "full" and not any("工具出错" in w for w in doc.warnings)
+    tools.on("twitter", "article", X.tw_err("api_error", "--max must be greater than 0"))
+    doc = backend(tools, environ=dict(COOKIE_ENV)).fetch_post(parse_x_url(URL))
+    assert doc.completeness == "partial" and "article_link_only" not in doc.flags
+    assert any("工具出错" in w and "api_error" in w for w in doc.warnings)
+    assert doc.source_type == "x_post" and "Worth reading" in doc.plain_text()
+
+
+def test_article_error_is_kept_when_the_post_itself_was_not_returned():
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "thread", X.out([])) \
+        .on("opencli", "article", X.Completed(0, "<html>format changed</html>", ""))
+    doc = backend(tools).fetch_post(parse_x_url(ARTICLE_URL))
+    assert doc.status == "not_found" and any("读长文" in w and "格式不认识" in w for w in doc.warnings)
+
+
+# ---------------------------------------------------------------- 3 先脱敏再截断；单引号键名
+
+def test_error_text_is_redacted_before_it_is_cut():
+    secret = "5e7a91c3d2" * 16                             # 假值，跨过第 200 个字符
+    register_secret(secret)
+    message = "request failed, header value was " + "x" * 150 + " " + secret
+    text = str(cb._classify("twitter-cli", "search", "api_error", message))
+    assert secret[:12] not in text and len(text) < 400
+    code_text = str(cb._classify("twitter-cli", "search", "x" * 30 + secret, "boom"))
+    assert secret[:8] not in code_text
+
+
+@pytest.mark.parametrize("template", [
+    "{{'x-csrf-token': '{v}'}}",
+    "{{'user-agent': 'Mozilla/5.0 (X11)', 'ct0': '{v}', 'accept': '*/*'}}",
+    "{{'cookie': 'auth_token=abc123abc123abc1; ct0={v}'}}",
+    "{{'api_key': \"{v}\"}}",
+    "TWITTER_CT0='{v}'",
+    'export TWITTER_CT0="{v}"',
+    "dict(password='{v}')",
+])
+def test_python_and_shell_quoting_of_secret_values_is_redacted(template):
+    value = "7c6b5a4d3e" * 16                              # 只在这里用的假值：没有登记成密钥，只能靠键名认出来
+    out = redact(template.format(v=value))
+    assert value not in out and value[:30] not in out and "***" in out
+
+
+def test_values_with_spaces_inside_single_quotes_are_redacted_whole():
+    out = redact("{'client_secret': 'two words 9f8e7d and more', 'page': 3}")
+    assert "9f8e7d" not in out and "two words" not in out and "'page': 3" in out
+
+
+def test_tool_error_that_echoes_request_headers_does_not_leak_half_a_cookie(tmp_path, capsys, monkeypatch):
+    """工具的错误消息用 Python 字典的写法回显请求头，Cookie 值正好跨过第 200 个字符：标准错误和输出目录里都不能有它的任何一截。"""
+    with_cookies(monkeypatch)
+    message = ("HTTP 429 Too Many Requests; request headers were {'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) "
+               "Chrome/131', 'x-twitter-active-user': 'yes', 'x-csrf-token': '%s'}" % FAKE_CT0)
+    assert message.index(FAKE_CT0) < 200 < message.index(FAKE_CT0) + len(FAKE_CT0)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "search",
+        X.tw_ok([X.tw_post(PID, "Polymarket BTC 5min recap", created_iso=None, createdAt=X.hours_ago(1))]),
+        X.tw_err("rate_limited", message))
+    code, out = run(["x", "collect", "--query", "a", "--query", "b"], tmp_path, capsys, tools)
+    assert code == 3
+    for text in (out.out, out.err, files_under(tmp_path / "out")):
+        assert FAKE_CT0[:12] not in text
+    assert "aborted" in files_under(tmp_path / "out")      # 确实走到了“先写盘再报错”那条路
+
+
+QUOTED_SECRET = "Zq8" + "k3v9x2m7p1" * 6                  # 假值，63 个字符：比错误消息里引用的长度（40）长
+
+
+@pytest.mark.parametrize("args,cfg", [
+    (["x", "search", "--timeframe", "5m"], '[x]\nsearch_source = "{v}"\n'),
+    (["x", "search", "--timeframe", "5m", "--source", "cli"], '[x.cli]\nsave = "{v}"\n'),
+    (["x", "search", "--timeframe", "5m", "--source", "cli"], '[x.cli]\nbackend = "{v}"\n'),
+    (["x", "collect", "--account", "{v}"], None),
+    (["x", "search", "--source", "cli", "--query=-{v}"], None),
+])
+def test_values_quoted_in_usage_errors_are_redacted_before_they_are_cut(tmp_path, capsys, monkeypatch, args, cfg):
+    """把密钥错写进配置或参数时，报错里引用的是截短的值：先截短的话，剩下的半截不等于登记过的密钥，会原样打出来。"""
+    monkeypatch.setenv("GITHUB_TOKEN", QUOTED_SECRET)      # 启动时登记成密钥
+    tools = X.FakeTools(installed=("opencli",))
+    code, out = run([a.format(v=QUOTED_SECRET) for a in args], tmp_path, capsys, tools,
+                    cfg=cfg.format(v=QUOTED_SECRET) if cfg else None)
+    assert code == 2 and QUOTED_SECRET[:12] not in out.err and tools.calls == []
+
+
+# ---------------------------------------------------------------- 4 退出码非 0 但标准输出能解析
+
+@pytest.mark.parametrize("tool,stdout", [
+    ("opencli", "[]"),
+    ("opencli", json.dumps([X.oc_post(PID)])),
+    ("twitter-cli", '{"ok": true, "data": []}'),
+    ("twitter-cli", json.dumps({"ok": True, "data": [X.tw_post(PID)]})),
+])
+def test_non_zero_exit_without_an_error_object_is_an_error_not_a_result(tool, stdout):
+    with pytest.raises(cb.BackendError, match="退出码 1"):
+        cb.parse_output(tool, "search", cb.Completed(1, stdout, "boom\n"))
+    assert cb.parse_output(tool, "search", cb.Completed(0, stdout, "boom\n")) is not None      # 退出码 0 照常
+
+
+def test_non_zero_exit_uses_stderr_only_to_classify_never_to_report():
+    with pytest.raises(cb.BackendNotLoggedIn) as e:
+        cb.parse_output("opencli", "search", cb.Completed(1, "[]", "Error: not logged in as my_private_handle\n"))
+    assert "my_private_handle" not in str(e.value)
+    with pytest.raises(cb.BackendUnavailable):                                   # 限流：必须能让整次运行停下
+        cb.parse_output("opencli", "search", cb.Completed(2, "[]", "HTTP 429 Too Many Requests\n"))
+    with pytest.raises(cb.BackendError) as e:
+        cb.parse_output("opencli", "thread", cb.Completed(1, "[]", "bridge disconnected for my_private_handle\n"))
+    assert "my_private_handle" not in str(e.value) and type(e.value) is cb.BackendError
+
+
+def test_failed_read_is_not_recorded_as_a_missing_post(tmp_path, capsys):
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "thread", cb.Completed(1, "[]", "Error: bridge disconnected"))
+    code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path, capsys, tools)
+    assert code == 4 and "不存在" not in out.out and "退出码 1" in out.out + out.err
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", cb.Completed(1, "[]", "Error: bridge disconnected"))
+    code, out = run(["x", "search", "--timeframe", "5m", "--source", "cli"], tmp_path / "s", capsys, tools)
+    assert code == 3 and "取回 0 条" in out.out and "退出码 1" in out.err       # 三次检索都失败：不是“0 条结果，退出码 0”
+
+
+# ---------------------------------------------------------------- 9 错误分类的三处漏洞
+
+@pytest.mark.parametrize("code,message,expected", [
+    ("429", "Request failed", cb.BackendUnavailable),
+    ("HTTP_429", "Request failed", cb.BackendUnavailable),
+    ("http-429", "", cb.BackendUnavailable),
+    ("api_error", "upstream said HTTP_429", cb.BackendUnavailable),
+    ("401", "Request failed", cb.BackendNotLoggedIn),
+    ("status_403", "Request failed", cb.BackendNotLoggedIn),
+    ("503", "upstream", cb.BackendUnavailable),
+    ("ERROR_502", "", cb.BackendUnavailable),
+    ("api_error", "request failed: status_code=500", cb.BackendUnavailable),
+    ("1429", "not a status code", cb.BackendError),
+    ("api_error", "took 429 ms to answer", cb.BackendError),
+])
+def test_bare_and_underscored_status_codes_are_classified(code, message, expected):
+    assert type(cb._classify("twitter-cli", "search", code, message)) is expected
+
+
+def test_a_bare_429_stops_the_run_before_the_next_call(tmp_path, capsys, monkeypatch):
+    with_cookies(monkeypatch)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "search", X.tw_ok([X.tw_post(PID, HIT)]), X.tw_err("429", "Request failed"),
+        X.tw_ok([X.tw_post(PID3, HIT)]))
+    code, out = run(["x", "search", "--timeframe", "5m", "--source", "cli"], tmp_path, capsys, tools)
+    assert code == 3 and "限流" in out.err and len(tools.calls) == 2             # 第三个检索词不再发出
+
+
+@pytest.mark.parametrize("tool,sub", [("twitter-cli", "tweet"), ("opencli", "thread"), ("twitter-cli", "article"),
+                                      ("twitter-cli", "search"), ("twitter-cli", "user-posts")])
+@pytest.mark.parametrize("message", [
+    "Your account is suspended and is not permitted to access this feature",
+    "Authorization: Denied by access control: Missing TwitterUserNotSuspended",
+    "To protect our users from spam, your account is temporarily locked",
+])
+def test_own_account_suspension_is_a_login_problem_not_an_unavailable_post(tool, sub, message):
+    assert type(cb._classify(tool, sub, "api_error", message)) is cb.BackendNotLoggedIn
+
+
+def test_posts_by_suspended_or_protected_authors_are_still_unavailable(tmp_path, capsys, monkeypatch):
+    for message in ("This post is from a suspended account", "This account is protected", "Tweet withheld in your country"):
+        exc = cb._classify("twitter-cli", "tweet", "api_error", message)
+        assert type(exc) is cb.PostMissing and exc.status == "unavailable"
+    with_cookies(monkeypatch)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "tweet", X.tw_err("api_error", "Your account is suspended and is not permitted to access this feature"))
+    code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path, capsys, tools)
+    assert code == 2 and "登录" in out.err and not (tmp_path / "out" / "store").exists()   # 不是“帖子不可用，退出码 0”
+
+
+@pytest.mark.parametrize("message", ["Chrome executable not found", "Browser bridge extension not found, please install it",
+                                     "command not found: node"])
+def test_not_found_wording_alone_means_neither_unsupported_search_nor_a_missing_post(message):
+    assert type(cb._classify("opencli", "search", "", message)) is cb.BackendError
+    assert type(cb._classify("opencli", "thread", "", message)) is cb.BackendError       # 读单条同理：不能记成“帖子不存在”
+
+
+def test_explicit_not_found_is_still_recognised():
+    assert type(cb._classify("twitter-cli", "search", "not_found", "")) is cb.SearchUnsupported
+    assert type(cb._classify("twitter-cli", "search", "api_error", "Twitter API error (HTTP 404): ")) is cb.SearchUnsupported
+    assert type(cb._classify("twitter-cli", "search", "404", "")) is cb.SearchUnsupported
+    for code, message in (("not_found", ""), ("api_error", "Twitter API error (HTTP 404): "), ("api_error", "Tweet not found"),
+                          ("", "This post has been deleted")):
+        exc = cb._classify("twitter-cli", "tweet", code, message)
+        assert type(exc) is cb.PostMissing and exc.status == "not_found"
+
+
+def test_search_error_about_a_missing_browser_does_not_switch_tools(tmp_path, capsys, monkeypatch):
+    """opencli 报“找不到浏览器”：这不是“站内搜索返回 404”，不能换工具，也不能改读时间线。"""
+    with_cookies(monkeypatch)
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on(
+        "opencli", "search", X.Completed(1, json.dumps({"error": "Chrome executable not found"}), ""))
+    code, out = run(["x", "search", "--query", "polymarket btc 5min", "--source", "cli"], tmp_path, capsys, tools)
+    assert code == 3 and "404" not in out.out + out.err and "不是全站搜索" not in out.out
+    assert tools.subs() == [("agent-reach", "doctor"), ("opencli", "search")]
+
+
+# ---------------------------------------------------------------- 10 只有 X 自己的长文地址才触发读长文
+
+@pytest.mark.parametrize("url,expected", [
+    (f"https://x.com/sample_user/article/{PID}", True),
+    (f"http://x.com/i/article/{PID}", True),
+    (f"https://twitter.com/i/article/{PID}?s=20", True),
+    (f"x.com/sample_user/article/{PID}/", True),
+    ("https://www.example-news.com/article/2026/btc", False),
+    (f"https://example.org/?next=https://x.com/i/article/{PID}", False),
+    (f"https://x.com.evil.example/i/article/{PID}", False),
+    (f"https://x.com/sample_user/status/{PID}?ref=/article/", False),
+    ("https://x.com/sample_user/article/not-a-number", False),
+    ("", False), (None, False), ({"url": "x"}, False),
+])
+def test_article_addresses_are_recognised_by_host_and_path(url, expected):
+    assert xurls.is_article_url(url) is expected
+
+
+def test_ordinary_links_containing_article_do_not_trigger_the_article_call():
+    post = X.tw_post(PID, "Good read https://t.co/AbCdEf1234",
+                     urls=["https://www.example-news.com/article/2026/btc",
+                           f"https://example.org/?next=https://x.com/i/article/{PID2}"])
+    tools = X.FakeTools(installed=("twitter",)).on("twitter", "tweet", X.tw_ok([post]))      # 没有为 article 准备输出
+    doc = backend(tools, environ=dict(COOKIE_ENV)).fetch_post(parse_x_url(URL))
+    assert tools.subs() == [("twitter", "tweet")] and doc.completeness == "full"
+    assert not any("长文" in w for w in doc.warnings)
+    doc = backend(tools, environ=dict(COOKIE_ENV)).fetch_post(parse_x_url(URL + "?ref=/article/"))
+    assert len(tools.calls) == 2 and doc.source_type == "x_post"                            # 地址参数里的字样不算
+
+
+# ---------------------------------------------------------------- 11 列表里带媒体的纯链接帖
+
+def test_media_only_posts_in_a_listing_are_not_flagged_as_article_links():
+    item = cb.to_item("twitter-cli", "search", X.tw_post(PID, "https://t.co/AbCdEf1234",
+                                                          media=[{"type": "photo", "url": X.IMAGE}]))
+    assert [b.type for b in item.doc.blocks] == ["paragraph", "image"]
+    assert item.doc.flags == ["cli_listing"]
+    item = cb.to_item("opencli", "search", X.oc_post(PID, "https://t.co/AbCdEf1234", media_urls=[X.VIDEO],
+                                                    media_posters=[X.POSTER]))
+    assert "article_link_only" not in item.doc.flags
+
+
+# ---------------------------------------------------------------- 13 字段形状不对
+
+def odd_urls(pid: str) -> dict:
+    return X.tw_post(pid, "text", urls=[{"url": "https://t.co/a", "expanded": "https://example.org"}])
+
+
+def test_odd_field_shapes_count_as_invalid_items_instead_of_crashing():
+    huge = X.tw_post(PID2, "text", likes="9" * 310)                             # 转成数字会溢出
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "search", X.tw_ok([odd_urls(PID), huge, X.tw_post(PID3, "fine")]), X.tw_ok([odd_urls(PID)]))
+    b = backend(tools, environ=dict(COOKIE_ENV))
+    assert [i.doc.doc_id for i in b.search("twitter-cli", "q", 5)] == [PID3] and b.stats["items_invalid"] == 2
+    with pytest.raises(cb.BackendError, match="格式"):                           # 全部无效：输出格式不认识
+        b.search("twitter-cli", "q", 5)
+
+
+def test_reading_one_post_with_an_odd_shape_is_a_tool_error_not_a_crash():
+    tools = X.FakeTools(installed=("twitter",)).on("twitter", "tweet", X.tw_ok([odd_urls(PID)]))
+    doc = backend(tools, environ=dict(COOKIE_ENV)).fetch_post(parse_x_url(URL))
+    assert doc.status == "error" and any("格式不认识" in w for w in doc.warnings)
+
+
+def test_retweets_do_not_hide_a_page_of_unreadable_items():
+    retweet = X.tw_post(PID, "RT @a: x", is_retweet=True)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "search", X.tw_ok([retweet, {"author": {}}, {"id": PID2}]), X.tw_ok([retweet, retweet]))
+    b = backend(tools, environ=dict(COOKIE_ENV))
+    with pytest.raises(cb.BackendError, match="编号或正文"):                     # 1 条转推加 2 条缺字段：非转推的全都无效
+        b.search("twitter-cli", "q", 5)
+    assert b.stats == {"retweets_skipped": 1, "items_invalid": 2}
+    assert b.search("twitter-cli", "q", 5) == []                                 # 全是转推：0 条，不算出错
+
+
+def test_quoted_post_with_a_non_numeric_id_is_dropped_with_a_warning():
+    item = cb.to_item("opencli", "search", X.oc_post(PID, "outer text", quoted={"id": "../../etc x", "author": "q",
+                                                                               "text": "quoted words"}))
+    assert [b.type for b in item.doc.blocks] == ["paragraph"] and any("引用" in w for w in item.doc.warnings)
+    assert "../" not in item.doc.to_json() and "quoted words" not in item.doc.to_json()
+    good = cb.to_item("opencli", "search", X.oc_post(PID, "outer text", quoted=X.oc_quote(PID2)))
+    assert good.doc.blocks[-1].child.doc_id == PID2 and not good.doc.warnings
+
+
+def test_one_odd_item_does_not_throw_away_what_a_collect_run_already_fetched(tmp_path, capsys, monkeypatch):
+    with_cookies(monkeypatch)
+    tools = X.FakeTools(installed=("twitter",)).on(
+        "twitter", "search",
+        X.tw_ok([X.tw_post(PID, "Polymarket BTC 5min recap", created_iso=None, createdAt=X.hours_ago(2))]),
+        X.tw_ok([X.tw_post(PID2, "Polymarket BTC 5min again", created_iso=None, createdAt=X.hours_ago(2))]),
+        X.tw_ok([odd_urls(PID3)]))
+    code, out = run(["x", "collect", "--query", "a", "--query", "b", "--query", "c"], tmp_path, capsys, tools)
+    assert code == 4 and "TypeError" not in out.err and "格式" in out.err
+    digest = next((tmp_path / "out" / "x" / "collect").glob("*/digest.json"))
+    assert {e["post_id"] for e in json.loads(digest.read_text(encoding="utf-8"))["items"]} == {PID, PID2}
+
+
+# ---------------------------------------------------------------- 14 [x.cli] 的数值范围
+
+@pytest.mark.parametrize("key,value", [
+    ("min_interval_seconds", float("nan")), ("min_interval_seconds", float("inf")), ("min_interval_seconds", -1),
+    ("min_interval_seconds", 1.5),
+    ("timeout_seconds", 0), ("timeout_seconds", -5), ("timeout_seconds", float("inf")), ("timeout_seconds", float("nan")),
+    ("max_calls_per_run", 0), ("max_calls_per_run", -3), ("max_calls_per_run", 2.5), ("max_calls_per_run", float("inf")),
+    ("max_calls_per_run", True),
+])
+def test_backend_numbers_out_of_range_are_configuration_errors(key, value):
+    with pytest.raises(config.ConfigError, match=key):
+        backend(X.FakeTools(), **{key: value})
+
+
+def test_reasonable_backend_numbers_are_accepted(clock):
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.out([]))
+    b = backend(tools, clock=clock, min_interval_seconds=2, timeout_seconds=0.5, max_calls_per_run=1)
+    assert (b.gap, b.timeout, b.max_calls) == (2.0, 0.5, 1)
+
+
+@pytest.mark.parametrize("line,word", [("min_interval_seconds = nan", "不小于 2"), ("min_interval_seconds = 1", "不小于 2"),
+                                       ("timeout_seconds = -inf", "大于 0"), ("max_calls_per_run = 0", "正整数")])
+def test_bad_backend_numbers_in_a_config_file_are_exit_2_and_start_nothing(tmp_path, capsys, line, word):
+    tools = X.FakeTools(installed=("opencli",))
+    code, out = run(["x", "search", "--timeframe", "5m", "--source", "cli"], tmp_path, capsys, tools,
+                    cfg=f"[x.cli]\n{line}\n")
+    assert code == 2 and "参数错误" in out.err and line.split()[0] in out.err and word in out.err
+    assert tools.calls == [] and tools.looked_up == []
+
+
+# ---------------------------------------------------------------- 15 检索词和账号名里的控制字符
+
+@pytest.mark.parametrize("query", ["a\x1b[31mb", "tab\there", "a\x0bb", "a\u2028b", "a\u2029b", "del\x7f", "a\x85b",
+                                   "bell\x07", "nul\x00"])
+def test_control_characters_in_queries_are_rejected(query):
+    with pytest.raises(cb.InvalidArgument):
+        cb.clean_query(query)
+    with pytest.raises(cb.InvalidArgument):
+        cb.build_argv("opencli", "search", query=query, count=5)
+
+
+def test_plain_queries_with_operators_and_other_scripts_still_pass():
+    for query in ('polymarket "btc 5min" OR kalshi -giveaway min_faves:10', "比特币 5 分钟", "  padded  "):
+        assert cb.clean_query(query) == query.strip()
+
+
+@pytest.mark.parametrize("user", ["a\tb", "ab\x1b", "ab\u2028c", "\x00ab", "a\x7f"])
+def test_control_characters_in_account_names_are_rejected(user):
+    """钉住已有行为：账号名只能是字母、数字和下划线，控制字符本来就过不去。"""
+    with pytest.raises(cb.InvalidArgument):
+        cb.clean_handle(user)
+
+
+# ---------------------------------------------------------------- 16 子进程的环境
+
+def test_child_environment_drops_everything_named_like_a_credential():
+    harmless = {"PATH": "/usr/bin", "HOME": "/srv/fake-home", "HTTPS_PROXY": "http://proxy.example:8080",
+                "XDG_CONFIG_HOME": "/x", "NODE_OPTIONS": "--max-old-space-size=512", "LANG": "C.UTF-8",
+                "MONKEY_BUSINESS": "1", "KEYBOARD_LAYOUT": "us"}
+    sensitive = {name: f"fake-value-{i}" for i, name in enumerate([
+        "ETHERSCAN_API_KEY", "OPENAI_APIKEY", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "MYSQL_PASSWD", "SESSION_COOKIE",
+        "GOOGLE_APPLICATION_CREDENTIALS", "WALLET_PRIVATE_KEY", "npm_config_authToken", "Some_Api_Key", "HF_TOKEN",
+        "X_BEARER_TOKEN", "NOTION_TOKEN", "NOTION_PARENT_ID", "GITHUB_TOKEN", "GH_TOKEN"])}
+    environ = {**harmless, **sensitive, **COOKIE_ENV}
+    for tool in ("opencli", "agent-reach"):
+        assert cb.child_env(environ, tool) == {**harmless, "NO_COLOR": "1"}
+    assert cb.child_env(environ, "twitter-cli", COOKIE_ENV) == {**harmless, "NO_COLOR": "1", **COOKIE_ENV}
+    assert cb.child_env(environ, "opencli", COOKIE_ENV) == {**harmless, "NO_COLOR": "1"}   # 登录信息只给 twitter-cli
+
+
+# ---------------------------------------------------------------- 23 真的启动一个子进程（Python 自己，不是第三方工具）
+
+def test_the_real_runner_is_what_these_tests_call():
+    assert REAL_RUNNER.__name__ == "default_runner" and REAL_RUNNER.__module__ == cb.__name__
+    assert cb.default_runner is not REAL_RUNNER            # 保险还在：模块属性此刻是“一调用就报错”的替身
+
+
+def test_default_runner_returns_exit_code_stdout_and_stderr_and_passes_only_the_given_environment():
+    script = ("import os, sys; print('out:' + os.environ.get('MARK', '?') + ':' + str(os.environ.get('HOME')));"
+              " print('err-line', file=sys.stderr); sys.exit(3)")
+    done = REAL_RUNNER([sys.executable, "-c", script], {"MARK": "from-test"}, 30.0)
+    assert (done.returncode, done.stdout.strip(), done.stderr.strip()) == (3, "out:from-test:None", "err-line")
+
+
+def test_default_runner_survives_output_that_is_not_utf8():
+    script = "import sys; sys.stdout.buffer.write(b'ok \\xff\\xfe caf\\xe9\\n'); sys.stderr.buffer.write(b'\\x80\\x81')"
+    done = REAL_RUNNER([sys.executable, "-c", script], {}, 30.0)
+    assert done.returncode == 0 and done.stdout.startswith("ok ") and "\ufffd" in done.stdout and "\ufffd" in done.stderr
+
+
+def test_default_runner_gives_the_child_an_empty_stdin():
+    """标准输入接空设备：工具想交互式提问时立刻读到文件结尾，不会挂住等人输入。"""
+    done = REAL_RUNNER([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], {}, 30.0)
+    assert done.returncode == 0 and done.stdout.strip() == "''"
+
+
+def test_default_runner_kills_the_child_on_timeout_and_the_backend_reports_a_timeout(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    script = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+
+    def slow(argv, env, timeout):                          # 真的执行，只是把要启动的程序换成 Python 自己
+        return REAL_RUNNER([sys.executable, "-c", script], env, timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        slow([], {}, 1.5)
+    child = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):                # 进程已经被杀掉并回收
+        os.kill(child, 0)
+    tools = X.FakeTools(installed=("opencli",))
+    b = cb.CliBackend({**CFG, "x": {**CFG["x"], "cli": {**CFG["x"]["cli"], "timeout_seconds": 1.5}}}, runner=slow,
+                      which=tools.which, environ={}, sleep=lambda s: None)
+    with pytest.raises(cb.BackendUnavailable, match="没有返回"):
+        b.search("opencli", "q", 5)

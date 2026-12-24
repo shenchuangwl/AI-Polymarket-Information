@@ -75,8 +75,6 @@ class Context:
             from .x.cli_backend import CliBackend
             extra = {"sleep": self.sleep} if self.sleep is not None else {}
             self._backend = CliBackend(self.cfg, runner=self.runner, which=self.which, **extra)
-            if self._backend.gap_raised:
-                say(f"提示：x.cli.min_interval_seconds 低于 2 秒，按 {self._backend.gap:g} 秒执行", err=True)
         return self._backend
 
     def store(self) -> Store:
@@ -348,7 +346,7 @@ def _search_source(ctx: Context, token: str | None) -> str:
     a, cfg = ctx.args, ctx.cfg
     source = a.source or config_mod.get(cfg, "x.search_source", "auto")
     if source not in SEARCH_SOURCES:
-        raise config_mod.ConfigError(f"x.search_source 的取值不认识：{str(source)[:40]!r}（可用：{'、'.join(SEARCH_SOURCES)}）")
+        raise config_mod.ConfigError(f"x.search_source 的取值不认识：{redact(str(source))[:40]!r}（可用：{'、'.join(SEARCH_SOURCES)}）")
     if source == "cli" and a.links:
         raise UsageError("--source cli 不能和 --links 一起用：要么用本机会话检索，要么用链接清单")
     if source == "links" and not a.links:
@@ -437,7 +435,7 @@ SAVE_NOTES = {"created": "新存", "updated": "更新", "unchanged": "没有变�
 def _save_mode(ctx: Context) -> str:
     mode = getattr(ctx.args, "save", None) or config_mod.get(ctx.cfg, "x.cli.save", "matched")
     if mode not in SAVE_MODES:
-        raise config_mod.ConfigError(f"x.cli.save 的取值不认识：{str(mode)[:40]!r}（可用：{'、'.join(SAVE_MODES)}）")
+        raise config_mod.ConfigError(f"x.cli.save 的取值不认识：{redact(str(mode))[:40]!r}（可用：{'、'.join(SAVE_MODES)}）")
     return mode
 
 
@@ -866,7 +864,7 @@ def _load_manual(path: str) -> dict:
             raise UsageError(f"复核文件里 {name} 的值应该是对象，写法：{shape}")
         verdict = entry.get("malware_verdict")
         if verdict is not None and verdict not in MALWARE_VERDICTS:
-            raise UsageError(f"复核文件里 {name} 的结论 {str(verdict)[:30]!r} 不认识（可用：{'、'.join(MALWARE_VERDICTS)}）")
+            raise UsageError(f"复核文件里 {name} 的结论 {redact(str(verdict))[:30]!r} 不认识（可用：{'、'.join(MALWARE_VERDICTS)}）")
         if not isinstance(entry.get("reason", ""), str):
             raise UsageError(f"复核文件里 {name} 的 reason 应该是文字")
     return data
@@ -1068,7 +1066,7 @@ def main(argv: list[str] | None = None, transport=None, sleep=None, runner=None,
         print("已中断；已完成的部分保留在输出目录里，重新执行会接着做", file=sys.stderr)
         return EXIT_ERROR
     except re.error as exc:                                # 程序自己的正则不会错：能走到这里的只有配置或规则文件里的
-        print(redact(f"参数错误：配置或规则文件里有写错的正则：{exc}（{str(exc.pattern)[:60]!r}）"), file=sys.stderr)
+        print(redact(f"参数错误：配置或规则文件里有写错的正则：{exc}（{redact(str(exc.pattern))[:60]!r}）"), file=sys.stderr)
         return EXIT_USAGE
     except OSError as exc:
         print(redact(f"文件读写出错：{exc}"), file=sys.stderr)
