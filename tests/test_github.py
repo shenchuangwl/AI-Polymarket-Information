@@ -235,7 +235,7 @@ def test_stage_f_scores_every_part_and_grades():
     ({"license_spdx": None}, "没有许可证"),
     ({"license_spdx": "NOASSERTION", "license_text": "For non-commercial use only"}, "许可证与商业使用冲突"),
     ({"pushed_at": "2025-06-01T00:00:00Z"}, "超过 365 天"),
-    ({"description": "misc", "readme": "", "source_files": {}, "manifests": {}, "tree": []}, "缺少关键模块"),
+    ({"description": "misc", "topics": [], "readme": "", "source_files": {}, "manifests": {}, "tree": []}, "缺少关键模块"),
 ])
 def test_stage_f_hard_gates(over, reason):
     f = evaluate.stage_f(record(**over), REQS, CFG, NOW)
@@ -579,3 +579,15 @@ def test_risk_control_rule_does_not_apply_to_data_projects():
     g = evaluate.stage_g(data, f, REQS, CFG, ROUTES, {"malicious": [], "vulns": [], "checked": 3}, [], "5m", None, NOW)
     r06 = next(r for r in g["rules"] if r["rule"] == "R-06")
     assert r06["result"] == "pass" and "不适用" in r06["detail"]
+
+
+def test_key_module_gate_only_removes_repositories_that_never_mention_polymarket():
+    """README 里讲 Polymarket、但没有用到常见 SDK 名称的项目（例如依赖自家框架的机器人）不能被门槛误杀。"""
+    framework_bot = record(description="Polymarket open source trading bot", topics=[],
+                           readme="# Bot\n\nA free Polymarket trading robot.\n", source_files={},
+                           manifests={"requirements.txt": "SomeFramework[full]==2.1.1\n"}, config_templates={})
+    framework_bot["tree"] = [{"path": "bot/cli.py", "size": 10, "sha": "s"}]
+    f = evaluate.stage_f(framework_bot, REQS, CFG, NOW)
+    assert f["function"]["polymarket_api"]["strength"] == 0 and not any("缺少关键模块" in g for g in f["gates"])
+    sel = evaluate.select_key([framework_bot], {"good/bot": f}, CFG, "5m")
+    assert sel["on_topic"] == 0 and sel["filler"] == ["good/bot"]              # 没有接口证据：不算有关联，只能作为补足

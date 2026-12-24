@@ -174,9 +174,9 @@ def stage_f(rec: Mapping, reqs: Mapping, cfg: Mapping, now: datetime | None = No
                                 "score": round(feat["points"] * ev.strength, 2), **ev.as_dict()}
     out["function"] = function
     out["function_total"] = round(sum(f["score"] for f in function.values()), 2)
-    if out["complete"] and function.get("polymarket_api", {}).get("strength", 0) == 0:
-        # 关键模块就是 Polymarket 接口：描述、README、依赖和代码里都找不到它，说明这是别的题材的项目
-        out["gates"].append("缺少关键模块且难以扩展（找不到 Polymarket 接口的任何证据）")
+    if out["complete"] and find_evidence(rec, [r"polymarket"]).strength == 0:
+        # 描述、README、依赖、路径和代码里都没有出现 Polymarket：这是别的题材的项目
+        out["gates"].append("缺少关键模块且难以扩展（仓库里没有出现 Polymarket）")
     push = 0 if days is None else 10 if days <= 30 else 8 if days <= 90 else 5 if days <= 180 else 2 if days <= 365 else 0
     c90 = rec.get("commits_90d", 0)
     contrib = rec.get("contributors", 0)
@@ -366,8 +366,10 @@ def select_key(records: list[Mapping], f_all: Mapping[str, Mapping], cfg: Mappin
     n_s, n_d = int(gcfg.get("key_strategy", 10)) * scale, int(gcfg.get("key_data", 5)) * scale
     strategy = [n for n in ranked if by_name[n].get("category") != "data"]
     relevance = {n: timeframe_relevance(by_name[n], timeframe)["value"] for n in strategy}
-    on_topic = [n for n in strategy if relevance[n] >= min_rel]
-    filler = [n for n in strategy if relevance[n] < min_rel][: max(n_s - len(on_topic), 0)]
+    # 有关联 = 周期关联度达标，并且找得到 Polymarket 接口的证据（SDK、接口地址或客户端代码）
+    on_topic = [n for n in strategy if relevance[n] >= min_rel
+                and f_all[n]["function"].get("polymarket_api", {}).get("strength", 0) > 0]
+    filler = [n for n in strategy if n not in on_topic][: max(n_s - len(on_topic), 0)]
     key_s = on_topic[:n_s] + filler
     key_d = [n for n in ranked if by_name[n].get("category") == "data"][:n_d]
     wanted = {f.lower() for f in focus}
