@@ -3,19 +3,124 @@
 
 - 只读：能发出的命令只有 COMMANDS 表里的几种，表外的在启动进程之前就被拦下。
 - 登录信息只放进 twitter-cli 子进程的环境，不进命令行、不写文件、不写回本进程的环境。
-- 工具的标准错误和原始输出不转发、不记日志、不落盘。
+- 工具的标准错误和原始输出不转发、不记日志、不落盘；账号自己的资料（twitter status 的 user）读到就丢。
+- 不重试、不并发；相邻两次调用之间有间隔；一条命令的调用次数有上限。
+
+做法参考了 x-hotspots-daily 的采集部分，改掉了四处：后端名的大小写比较、任意子命令透传、
+把出错当成没有结果、把工具原始输出和账号信息写进文件。
 """
 
 from __future__ import annotations
 
+import ast
+import json
+import os
+import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Mapping
 
+from .. import config as config_mod
+from ..http import NetworkError
+from ..log import get_logger, redact, register_secret
+from ..model import Block, Document, Span, now_iso
+from .oembed import status_doc
+from .saved_html import orig_image_url
+from .urls import XUrl, post_url
+
+log = get_logger()
 AGENT_REACH_CONFIG = Path.home() / ".agent-reach" / "config.yaml"
+TOOLS = {"opencli": "opencli", "twitter-cli": "twitter", "agent-reach": "agent-reach"}     # 后端名 → 可执行文件名
+BACKENDS = ("opencli", "twitter-cli")
+COOKIE_VARS = {"twitter_auth_token": "TWITTER_AUTH_TOKEN", "twitter_ct0": "TWITTER_CT0"}   # 文件里的键 → 环境变量
+STRIPPED_VARS = ("X_BEARER_TOKEN", "NOTION_TOKEN", "NOTION_PARENT_ID", "GITHUB_TOKEN", "GH_TOKEN")
+THREAD_LIMIT = 20                                          # 读单条帖子时让 opencli 带回多少条（原帖在其中，按编号挑）
+MIN_GAP = 2.0
+PROBE_TIMEOUT = 60.0
+INSTALL_HINT = ("装其中一个再试：\n"
+                "  npm install -g @jackwener/opencli        装好后按它的说明在浏览器里登录 x.com\n"
+                "  uv tool install twitter-cli              或 pipx install twitter-cli；再设置 TWITTER_AUTH_TOKEN 和 TWITTER_CT0\n"
+                "不想使用登录会话：pm-info x search --links 链接清单.txt")
 
+# 只读白名单（唯一入口）。占位符：{query} 检索词，{count} 条数，{user} 公开账号名，{post_id} 帖子编号。
+# 故意不放进来的：首页时间线、个人资料、书签、私信（返回登录账号自己的内容），agent-reach check-update，以及全部写命令。
+COMMANDS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("opencli", "search"): ("twitter", "search", "{query}", "--limit", "{count}", "-f", "json"),
+    ("opencli", "tweets"): ("twitter", "tweets", "{user}", "--limit", "{count}", "-f", "json"),
+    ("opencli", "thread"): ("twitter", "thread", "{post_id}", "--limit", str(THREAD_LIMIT), "-f", "json"),
+    ("opencli", "article"): ("twitter", "article", "{post_id}", "-f", "json"),
+    ("twitter-cli", "search"): ("search", "{query}", "-n", "{count}", "--json"),
+    ("twitter-cli", "user-posts"): ("user-posts", "{user}", "-n", "{count}", "--json"),
+    ("twitter-cli", "tweet"): ("tweet", "{post_id}", "-n", "1", "--json"),
+    ("twitter-cli", "article"): ("article", "{post_id}", "--json"),
+    ("twitter-cli", "status"): ("status", "--json"),                    # 只给 doctor 用
+    ("agent-reach", "doctor"): ("doctor", "--json"),
+}
+SEARCH_SUB = {"opencli": "search", "twitter-cli": "search"}
+TIMELINE_SUB = {"opencli": "tweets", "twitter-cli": "user-posts"}
+READ_SUB = {"opencli": "thread", "twitter-cli": "tweet"}
+PROBE_SUBS = {("twitter-cli", "status"), ("agent-reach", "doctor")}     # 不读帖子的两条，不计入调用上限
+_HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
+_POST_ID = re.compile(r"\d{5,25}")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_TCO_ONLY = re.compile(r"\s*https?://t\.co/\w+\s*")
+_VIDEO_ID = re.compile(r"/(?:amplify_video|ext_tw_video|tweet_video)/([A-Za-z0-9_-]+)")
+METRIC_KEYS = ("likes", "retweets", "replies", "quotes", "views", "bookmarks")
+SCORE_WEIGHTS = {"likes": 3, "retweets": 5, "replies": 2, "quotes": 4, "bookmarks": 3, "views": 0.001}
+
+
+# ---------------------------------------------------------------- 异常
+
+class ReadOnlyViolation(RuntimeError):
+    """要执行的命令不在只读白名单里：这是程序缺陷，不启动进程（退出码 1）。"""
+
+
+class BackendSetupError(Exception):
+    """使用者自己能解决的前提问题：没装、没登录、参数不合规、超过调用上限（退出码 2）。"""
+
+
+class BackendNotInstalled(BackendSetupError):
+    pass
+
+
+class BackendNotLoggedIn(BackendSetupError):
+    pass
+
+
+class InvalidArgument(BackendSetupError):
+    pass
+
+
+class CallLimitExceeded(BackendSetupError):
+    pass
+
+
+class BackendUnavailable(NetworkError):
+    """超时、限流（429）、5xx、工具报网络错误（退出码 3）。遇到就停，不重试，也不换工具（是同一个账号）。"""
+
+
+class SearchUnsupported(Exception):
+    """这个工具的站内搜索本身不可用（例如 twitter-cli 返回 404）。不直接退出，由调用方换工具或走后备。"""
+
+
+class PostMissing(Exception):
+    """读单条帖子：不存在（not_found）或受保护（unavailable）。这是正常结果，不是出错。"""
+
+    def __init__(self, status: str, note: str):
+        super().__init__(note)
+        self.status = status
+
+
+class BackendError(Exception):
+    """其他工具错误，或输出看不懂。绝不当成“没有结果”。"""
+
+
+# ---------------------------------------------------------------- 执行器
 
 @dataclass(frozen=True)
 class Completed:
@@ -36,3 +141,622 @@ def default_runner(argv: list[str], env: dict[str, str], timeout: float) -> Comp
 
 def default_which(name: str) -> str | None:
     return shutil.which(name)
+
+
+# ---------------------------------------------------------------- 参数校验与命令表
+
+def clean_handle(user: object) -> str:
+    name = str(user or "").strip().lstrip("@")
+    if not _HANDLE.fullmatch(name):
+        raise InvalidArgument(f"账号名不合规：{str(user)[:40]!r}（只能是 1–15 位字母、数字或下划线）")
+    return name
+
+
+def clean_post_id(post_id: object) -> str:
+    pid = str(post_id or "")
+    if not _POST_ID.fullmatch(pid):
+        raise InvalidArgument(f"帖子编号不合规：{pid[:40]!r}（应该是 5–25 位数字）")
+    return pid
+
+
+def clean_query(query: object) -> str:
+    q = str(query or "").strip()
+    if not q:
+        raise InvalidArgument("检索词是空的")
+    if q.startswith("-"):
+        raise InvalidArgument(f"检索词不能以 - 开头（会被工具当成选项）：{q[:40]!r}")
+    if "\n" in q or "\r" in q or "\x00" in q:
+        raise InvalidArgument("检索词里不能有换行或 NUL")
+    if len(q) > 500:
+        raise InvalidArgument(f"检索词太长（{len(q)} 个字符，最多 500）")
+    return q
+
+
+def clamp_count(count: object) -> str:
+    try:
+        n = int(count)                                    # type: ignore[call-overload]
+    except (TypeError, ValueError) as exc:
+        raise InvalidArgument(f"条数不是整数：{str(count)[:20]!r}") from exc
+    return str(max(1, min(n, 100)))
+
+
+_CLEAN: dict[str, Callable[[object], str]] = {"{query}": clean_query, "{count}": clamp_count, "{user}": clean_handle,
+                                              "{post_id}": clean_post_id}
+
+
+def build_argv(tool: str, sub: str, **params: object) -> list[str]:
+    """从命令表里取模板，填入校验过的参数。表外的（工具，子命令）拼不出来。用不到的参数会被忽略。"""
+    template = COMMANDS.get((tool, sub))
+    if template is None:
+        raise ReadOnlyViolation(f"不允许的命令：{tool} {sub}（不在只读白名单里）")
+    argv = [TOOLS[tool]]
+    for part in template:
+        argv.append(_CLEAN[part](params.get(part[1:-1])) if part in _CLEAN else part)
+    return argv
+
+
+def verify_argv(argv: list[str]) -> tuple[str, str]:
+    """启动进程前的第二道检查：从命令行反推（工具，子命令），并逐个位置对照模板。手写的命令行也过不去。"""
+    if not argv:
+        raise ReadOnlyViolation("空命令")
+    tool = next((t for t, exe in TOOLS.items() if exe == argv[0]), None)
+    index = 2 if tool == "opencli" else 1
+    sub = argv[index] if tool and len(argv) > index else None
+    template = COMMANDS.get((tool, sub)) if tool and sub else None           # type: ignore[arg-type]
+    if template is None or len(argv) != len(template) + 1:
+        raise ReadOnlyViolation(f"不允许的命令：{' '.join(argv[:3])[:60]}（不在只读白名单里）")
+    for part, value in zip(template, argv[1:]):
+        try:
+            ok = _CLEAN[part](value) == value if part in _CLEAN else part == value
+        except InvalidArgument:
+            ok = False
+        if not ok:
+            raise ReadOnlyViolation(f"不允许的命令：{tool} {sub} 的参数不符合白名单模板")
+    return tool, sub                                                          # type: ignore[return-value]
+
+
+def normalize_backend(value: object) -> str:
+    """OpenCLI → opencli；twitter-cli / twitter_cli / twitter → twitter-cli；auto。其他取值是配置错误。"""
+    key = re.sub(r"[^a-z0-9]", "", str(value or "auto").lower())
+    known = {"auto": "auto", "opencli": "opencli", "twittercli": "twitter-cli", "twitter": "twitter-cli"}
+    if key not in known:
+        raise config_mod.ConfigError(f"x.cli.backend 的取值不认识：{str(value)[:40]!r}（可用：auto、opencli、twitter-cli）")
+    return known[key]
+
+
+# ---------------------------------------------------------------- 登录信息
+
+def _on(environ: Mapping[str, str], name: str) -> bool:
+    return str(environ.get(name, "")).strip().lower() in ("1", "true", "yes")
+
+
+def agent_reach_allowed(environ: Mapping[str, str]) -> bool:
+    """PM_INFO_NO_AGENT_REACH=1 或 PM_INFO_NO_DOTENV=1（“只用环境变量”）时，不读 agent-reach 的配置文件。"""
+    return not (_on(environ, "PM_INFO_NO_AGENT_REACH") or _on(environ, "PM_INFO_NO_DOTENV"))
+
+
+def _read_cookie_file(path: Path) -> dict[str, str]:
+    """只认两个顶层键，逐行匹配，其他内容一概不解析（不引入 YAML 依赖）。"""
+    found: dict[str, str] = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return found
+    for line in text.splitlines():
+        m = re.match(r"^(twitter_auth_token|twitter_ct0)\s*:\s*(.+)$", line)
+        if not m:
+            continue
+        value = m.group(2).strip()
+        if value[:1] in "\"'":
+            end = value.find(value[0], 1)
+            value = value[1:end] if end > 0 else value[1:]
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        if value:
+            found[COOKIE_VARS[m.group(1)]] = value
+    return found
+
+
+def load_cookies(environ: Mapping[str, str], path: str | Path | None, allow_file: bool = True) -> dict[str, str] | None:
+    """twitter-cli 要的两个值。环境变量里两个都有就用环境变量，不打开文件；否则在允许时读 agent-reach 的配置文件。
+    两个值必须来自同一处，不混用。读到后立刻登记给脱敏函数。都没有时返回 None。"""
+    names = tuple(COOKIE_VARS.values())
+    got = {n: environ.get(n, "") for n in names}
+    if not all(got.values()):
+        got = _read_cookie_file(Path(path)) if (allow_file and path is not None) else {}
+    if not all(got.get(n) for n in names):
+        return None
+    for value in got.values():
+        register_secret(value)
+    return {n: got[n] for n in names}
+
+
+def child_env(environ: Mapping[str, str], tool: str, cookies: Mapping[str, str] | None = None) -> dict[str, str]:
+    """子进程的环境：去掉本项目的其他令牌；X 登录信息只给 twitter-cli。"""
+    env = {k: v for k, v in environ.items() if k not in STRIPPED_VARS and k not in COOKIE_VARS.values()}
+    env["NO_COLOR"] = "1"
+    if tool == "twitter-cli" and cookies:
+        env.update(cookies)
+    return env
+
+
+# ---------------------------------------------------------------- 解析
+
+def _load_json(stdout: str) -> Any:
+    text = _ANSI.sub("", stdout or "").strip()
+    if not text:
+        raise ValueError("empty")
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    m = re.search(r"^[\[{]", text, re.M)                   # 前面多了横幅：从第一个行首的 [ 或 { 起再试一次
+    if not m:
+        raise ValueError("no json")
+    return json.JSONDecoder().raw_decode(text[m.start():])[0]
+
+
+def _has(text: str, *codes: str) -> bool:
+    return any(re.search(rf"(?:http|error|status|code)\W{{0,3}}{c}\b|\({c}\)", text) for c in codes)
+
+
+def _classify(tool: str, sub: str, code: str, message: str) -> Exception:
+    """把工具报告的错误分到我们自己的几类里。错误文字只带：我们的说明、错误代码、截短并脱敏的消息。"""
+    low = f"{code} {message}".lower()
+    shown = redact(" ".join(str(message).split())[:200])
+    detail = f"{tool} {sub} 报告 {redact(str(code)[:40]) or '错误'}" + (f"：{shown}" if shown else "")
+    reading = sub in READ_SUB.values() or sub == "article"
+    if _has(low, "429") or re.search(r"rate.?limit|too many requests", low):
+        return BackendUnavailable(f"被限流了，已停止（不重试、不换工具）。{detail}")
+    if reading and re.search(r"protected|not authorized to view|suspended|withheld", low):
+        return PostMissing("unavailable", f"{tool} 报告这条帖子受保护或不可见")
+    if _has(low, "401", "403") or re.search(r"not.?logged|log ?in|authenticat|unauthori[sz]ed|forbidden|credential|登录", low):
+        return BackendNotLoggedIn(f"{tool} 没有登录或会话已失效。{detail}")
+    not_found = "not_found" in low or "not found" in low or _has(low, "404")
+    if reading and not_found:
+        return PostMissing("not_found", f"{tool} 报告帖子不存在或已删除")
+    if sub == "search" and not_found:
+        return SearchUnsupported(f"{tool} 的站内搜索不可用（返回 404）")
+    if _has(low, r"5\d\d") or re.search(r"network|timed? ?out|timeout|connection|econn|enotfound|unavailable", low):
+        return BackendUnavailable(f"工具报告网络或服务端错误。{detail}")
+    return BackendError(detail)
+
+
+def _classify_text(tool: str, sub: str, done: Completed) -> Exception:
+    """输出不是 JSON：只凭几个关键词分类。标准输出用不上时才看标准错误，而且只用来分类，任何内容都不带出来。"""
+    text = _ANSI.sub("", done.stdout or "").strip() or (done.stderr if done.returncode != 0 else "")
+    low = text.lower()
+    size = len((done.stdout or "").encode("utf-8", "replace"))
+    if re.search(r"\b429\b|rate.?limit|too many requests", low):
+        return BackendUnavailable(f"{tool} {sub} 被限流了，已停止（不重试、不换工具）")
+    if re.search(r"not.?logged|log ?in required|please log ?in|login required|unauthori[sz]ed|\b401\b|\b403\b|未登录|请先登录",
+                 low):
+        return BackendNotLoggedIn(f"{tool} 没有登录或会话已失效（工具报告未登录或被拒绝）")
+    if re.search(r"timed? ?out|econnre|enotfound|network error|\b50[0-4]\b", low):
+        return BackendUnavailable(f"{tool} {sub} 报告网络或服务端错误")
+    return BackendError(f"{tool} {sub} 的输出格式不认识（退出码 {done.returncode}，标准输出 {size} 字节）。"
+                        "可能是工具升级后改了输出")
+
+
+def parse_output(tool: str, sub: str, done: Completed) -> list[dict]:
+    """只解析标准输出。空列表是“0 条”；非 JSON、形状不对一律是错误，绝不当成空结果。"""
+    try:
+        data = _load_json(done.stdout)
+    except ValueError:
+        raise _classify_text(tool, sub, done) from None
+    if tool == "agent-reach":
+        tw = data.get("twitter") if isinstance(data, dict) else None
+        if not isinstance(tw, dict):
+            raise BackendError("agent-reach doctor 的输出格式不认识")
+        return [{"status": tw.get("status"), "active_backend": tw.get("active_backend")}]      # 其余内容当场丢弃
+    if isinstance(data, dict) and data.get("ok") is False:
+        err = data.get("error") if isinstance(data.get("error"), dict) else {}
+        raise _classify(tool, sub, str(err.get("code") or ""), str(err.get("message") or ""))
+    if tool == "opencli":
+        if isinstance(data, dict) and isinstance(data.get("error"), (str, dict)):
+            err = data["error"] if isinstance(data["error"], dict) else {"message": data["error"]}
+            raise _classify(tool, sub, str(err.get("code") or ""), str(err.get("message") or ""))
+        if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+            raise BackendError(f"opencli {sub} 的输出格式不认识（应该是对象的列表）。可能是工具升级后改了输出")
+        return data
+    if not isinstance(data, dict) or data.get("ok") is not True or "data" not in data:
+        raise BackendError(f"twitter-cli {sub} 的输出格式不认识（缺少 ok 或 data）。可能是工具升级后改了输出")
+    payload = data["data"]
+    if (tool, sub) == ("twitter-cli", "status"):
+        return [{"authenticated": bool(isinstance(payload, dict) and payload.get("authenticated") is True)}]   # user 当场丢弃
+    if isinstance(payload, dict):
+        return [payload]
+    if not isinstance(payload, list) or not all(isinstance(x, dict) for x in payload):
+        raise BackendError(f"twitter-cli {sub} 的输出格式不认识（data 应该是列表或对象）")
+    return payload
+
+
+# ---------------------------------------------------------------- 规范化成 Document
+
+@dataclass
+class Item:
+    """一条取回的帖子：Document 加上不进 Document 的互动数（互动数每次都变，放进去会让内容哈希跟着变）。"""
+    doc: Document
+    metrics: dict[str, int | None] = field(default_factory=dict)
+    source: str = ""                                      # cli:<工具>:<子命令>
+
+    def score(self) -> float:
+        """互动加权分（公式来自 x-hotspots-daily）；缺的按 0。"""
+        return float(sum((self.metrics.get(k) or 0) * w for k, w in SCORE_WEIGHTS.items()))
+
+
+def _int(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(str(value).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _list(value: object) -> list:
+    """列表，或者列表的字符串写法（"['a', 'b']"）。"""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, str) and value.strip().startswith("["):
+        for load in (json.loads, ast.literal_eval):
+            try:
+                out = load(value)
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(out, (list, tuple)):
+                return list(out)
+    return []
+
+
+def to_utc(value: object) -> str | None:
+    """各种时间写法 → UTC 的 YYYY-MM-DDTHH:MM:SSZ；解析不了返回 None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    dt = None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)              # Tue Dec 22 10:28:02 +0000 2026；不依赖系统语言设置
+        except (TypeError, ValueError):
+            return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _paragraphs(text: str) -> list[Block]:
+    return [Block("paragraph", [Span(p)]) for p in (x.strip() for x in str(text or "").split("\n\n")) if p]
+
+
+def _media_block(url: object, poster: str | None, kind: str | None) -> Block | None:
+    """一个媒体地址 → 块。视频的封面只记在 poster 里，不另生成图片块。认不出时返回 None。"""
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return None
+    vid = _VIDEO_ID.search(url)
+    if "video.twimg.com/tweet_video/" in url or kind == "animated_gif":
+        return Block("gif", media_id=vid.group(1).split(".")[0] if vid else None, url=url, poster=poster or None)
+    if "video.twimg.com/" in url or kind == "video":
+        return Block("video", media_id=vid.group(1) if vid else None, url=url, poster=poster or None)
+    media_id, orig, _ = orig_image_url(url)
+    return Block("image", media_id=media_id, url=orig) if media_id is not None else None
+
+
+def _add_media(doc: Document, entries: list[tuple[object, str | None, str | None]]) -> None:
+    """entries 的每一项是（地址，封面，类型）。同一个媒体只留一份；认不出的只计数并告警。"""
+    seen: set[str] = set()
+    unknown = 0
+    for url, poster, kind in entries:
+        block = _media_block(url, poster, kind)
+        if block is None:
+            unknown += 1
+            continue
+        key = f"{block.type}:{block.media_id or block.url}"
+        if key not in seen:
+            seen.add(key)
+            doc.blocks.append(block)
+    if unknown:
+        doc.warnings.append(f"有 {unknown} 个媒体的类型不认识，没有保存（见原帖）")
+
+
+def _listing_flags(doc: Document, text: str) -> None:
+    """列表命令取回的一律 partial：列表不保证长文正文、线程后续和媒体齐全。"""
+    doc.completeness = "partial"
+    doc.flags.append("cli_listing")
+    if _TCO_ONLY.fullmatch(text or ""):
+        doc.flags.append("article_link_only")
+    if str(text or "").rstrip().endswith(("…", "...")):
+        doc.flags.append("text_may_be_truncated")
+
+
+def _opencli_doc(raw: Mapping, tool: str, sub: str, child: bool = False) -> Document:
+    pid = str(raw.get("id") or "").strip()
+    author = str(raw.get("author") or "").strip().lstrip("@")
+    handle = author if _HANDLE.fullmatch(author) else None
+    doc = Document(doc_id=pid, source_type="x_post", url=post_url(handle, pid) if handle else f"https://x.com/i/status/{pid}",
+                   adapter="cli", completeness="partial", author_handle=handle,
+                   author_name=(str(raw.get("name")).strip() or None) if raw.get("name") else None,
+                   published_at=to_utc(raw.get("created_at")))
+    doc.blocks += _paragraphs(str(raw.get("text") or ""))
+    if raw.get("created_at") and doc.published_at is None:
+        doc.warnings.append("发布时间解析不了，留空")
+    urls, posters = _list(raw.get("media_urls")), _list(raw.get("media_posters"))
+    _add_media(doc, [(u, posters[i] if i < len(posters) else None, None) for i, u in enumerate(urls)])
+    quoted = raw.get("quoted_tweet")
+    if isinstance(quoted, Mapping) and str(quoted.get("id") or "").strip() and not child:
+        doc.blocks.append(Block("embedded_post", child=_opencli_doc(quoted, tool, sub, child=True)))
+    if not child:
+        doc.fetched_at = now_iso()
+        doc.extra = {"backend": tool, "command": sub}
+    return doc
+
+
+def _twitter_doc(raw: Mapping, tool: str, sub: str) -> Document:
+    pid = str(raw.get("id") or "").strip()
+    author = raw.get("author") if isinstance(raw.get("author"), Mapping) else {}
+    screen = str(author.get("screenName") or "").strip().lstrip("@")
+    handle = screen if _HANDLE.fullmatch(screen) else None
+    when = raw.get("createdAtISO") or raw.get("createdAt")
+    doc = Document(doc_id=pid, source_type="x_post", url=post_url(handle, pid) if handle else f"https://x.com/i/status/{pid}",
+                   adapter="cli", completeness="partial", author_handle=handle,
+                   author_name=(str(author.get("name")).strip() or None) if author.get("name") else None,
+                   published_at=to_utc(when), fetched_at=now_iso(), extra={"backend": tool, "command": sub})
+    doc.blocks += _paragraphs(str(raw.get("text") or ""))
+    if when and doc.published_at is None:
+        doc.warnings.append("发布时间解析不了，留空")
+    media = [m for m in _list(raw.get("media")) if isinstance(m, Mapping)]
+    _add_media(doc, [(m.get("url"), None, str(m.get("type") or "") or None) for m in media])
+    links = [u for u in dict.fromkeys(_list(raw.get("urls"))) if isinstance(u, str) and u.startswith(("http://", "https://"))]
+    if links:                                              # 展开后的链接单独成段：正文不改动，钱包清单能从 link 里取到地址
+        spans: list[Span] = []
+        for i, u in enumerate(links):
+            spans += ([Span(" ")] if i else []) + [Span(u, link=u, kind="link")]
+        doc.blocks.append(Block("paragraph", spans))
+    return doc
+
+
+def _metrics(raw: Mapping, tool: str) -> dict[str, int | None]:
+    src = raw.get("metrics") if (tool == "twitter-cli" and isinstance(raw.get("metrics"), Mapping)) else raw
+    return {k: _int(src.get(k)) for k in METRIC_KEYS}
+
+
+def to_item(tool: str, sub: str, raw: Mapping) -> Item | None:
+    """一条列表条目 → Item。缺编号或正文的返回 None。"""
+    pid, text = str(raw.get("id") or "").strip(), raw.get("text")
+    if not _POST_ID.fullmatch(pid) or not isinstance(text, str) or not text.strip():
+        return None
+    doc = _twitter_doc(raw, tool, sub) if tool == "twitter-cli" else _opencli_doc(raw, tool, sub)
+    _listing_flags(doc, text)
+    return Item(doc, _metrics(raw, tool), f"cli:{tool}:{sub}")
+
+
+def is_retweet(tool: str, raw: Mapping) -> bool:
+    text = str(raw.get("text") or "")
+    return bool(raw.get("isRetweet") is True or raw.get("retweetedBy") or text.startswith("RT @"))
+
+
+# ---------------------------------------------------------------- 后端
+
+class CliBackend:
+    """选工具、拼命令、执行、解析。全程串行；任何失败都不自动重试。"""
+
+    def __init__(self, cfg: Mapping, *, runner: Runner | None = None, which: Callable[[str], str | None] | None = None,
+                 sleep: Callable[[float], None] | None = None, clock: Callable[[], float] | None = None,
+                 environ: Mapping[str, str] | None = None, agent_reach_path: str | Path | None = None):
+        xc = config_mod.get(cfg, "x.cli", {}) or {}
+        self.want = normalize_backend(xc.get("backend", "auto"))
+        self.gap = max(float(xc.get("min_interval_seconds", 6)), MIN_GAP)
+        self.gap_raised = float(xc.get("min_interval_seconds", 6)) < MIN_GAP
+        self.timeout = float(xc.get("timeout_seconds", 120))
+        self.max_calls = int(xc.get("max_calls_per_run", 30))
+        self._runner = runner
+        self._which = which
+        self._sleep = sleep if sleep is not None else time.sleep
+        self._clock = clock if clock is not None else time.monotonic
+        self._environ: Mapping[str, str] = os.environ if environ is None else environ
+        self._agent_reach_path = agent_reach_path
+        self._last_done: float | None = None
+        self._order: list[str] | None = None
+        self._cookies: dict[str, str] | None = None
+        self.agent_reach: dict | None = None               # agent-reach 报告的 {status, active_backend}（问到了才有）
+        self.calls = 0                                     # 读帖子的调用次数（计入上限）
+        self.stats = {"retweets_skipped": 0, "items_invalid": 0}
+
+    # ---- 底层 ----
+    def _find(self, exe: str) -> str | None:
+        return (self._which or default_which)(exe)
+
+    def plan(self, n_calls: int) -> None:
+        """开始前先算要调用几次，超过上限就拒绝执行。"""
+        if self.calls + n_calls > self.max_calls:
+            raise CallLimitExceeded(
+                f"这条命令最多要调用本机工具 {self.calls + n_calls} 次，超过上限 {self.max_calls} 次"
+                "（x.cli.max_calls_per_run）。请减少检索词或账号，或在自己的配置里调大这个上限")
+
+    def _twitter_cookies(self) -> dict[str, str]:
+        if self._cookies is None:
+            path = self._agent_reach_path if self._agent_reach_path is not None else AGENT_REACH_CONFIG
+            self._cookies = load_cookies(self._environ, path, agent_reach_allowed(self._environ))
+        if self._cookies is None:
+            raise BackendNotLoggedIn(
+                "twitter-cli 需要 TWITTER_AUTH_TOKEN 和 TWITTER_CT0（你自己的 X 登录信息）。放进环境变量或 .env；"
+                "装了 Agent Reach 的话，程序会从它的配置文件里读（PM_INFO_NO_AGENT_REACH=1 或 PM_INFO_NO_DOTENV=1 时不读）")
+        return self._cookies
+
+    def _spawn(self, argv: list[str], timeout: float) -> Completed:
+        tool, sub = verify_argv(argv)                      # 表外的命令到不了下面
+        exe = self._find(argv[0])
+        if not exe:
+            raise BackendNotInstalled(f"没有找到 {argv[0]}（{tool}）。{INSTALL_HINT}")
+        env = child_env(self._environ, tool, self._twitter_cookies() if tool == "twitter-cli" else None)
+        if self._last_done is not None:
+            wait = self._last_done + self.gap - self._clock()
+            if wait > 0:
+                self._sleep(wait)
+        log.debug("本机工具：%s（超时 %.0f 秒）", " ".join(argv), timeout)       # 只有工具名、检索词和公开账号名
+        try:
+            done = (self._runner or default_runner)([exe, *argv[1:]], env, timeout)
+        except subprocess.TimeoutExpired:
+            raise BackendUnavailable(f"{tool} {sub} 超过 {timeout:.0f} 秒没有返回，已停止") from None
+        except OSError as exc:                             # 错误文字里可能有带主目录的路径：只留类型
+            raise BackendError(f"{tool} 启动失败（{type(exc).__name__}）") from None
+        finally:
+            self._last_done = self._clock()
+        log.debug("本机工具：%s %s 退出码 %s，标准输出 %s 字节", tool, sub, done.returncode,
+                  len(done.stdout.encode("utf-8", "replace")))
+        return done
+
+    def call(self, tool: str, sub: str, **params: object) -> list[dict]:
+        argv = build_argv(tool, sub, **params)
+        probe = (tool, sub) in PROBE_SUBS
+        if not probe:
+            if self.calls >= self.max_calls:
+                raise CallLimitExceeded(f"已经调用本机工具 {self.calls} 次，达到上限（x.cli.max_calls_per_run）")
+            self.calls += 1
+        done = self._spawn(argv, PROBE_TIMEOUT if probe else self.timeout)
+        return parse_output(tool, sub, done)
+
+    # ---- 选工具 ----
+    def installed(self) -> list[str]:
+        return [b for b in BACKENDS if self._find(TOOLS[b])]
+
+    def order(self) -> list[str]:
+        """可用的工具，首选在前。指定了就只用它；auto 时问一次 agent-reach doctor（只取两个字段），问不到不算错。"""
+        if self._order is not None:
+            return list(self._order)
+        installed = self.installed()
+        if self.want != "auto":
+            if self.want not in installed:
+                raise BackendNotInstalled(f"指定的 X 本机工具没有安装：{self.want}（可执行文件 {TOOLS[self.want]}）。{INSTALL_HINT}")
+            order = [self.want]
+        elif not installed:
+            raise BackendNotInstalled(f"没有找到可用的 X 本机工具（opencli 或 twitter）。{INSTALL_HINT}")
+        else:
+            order = list(installed)
+            if self._find(TOOLS["agent-reach"]):
+                try:
+                    self.agent_reach = self.call("agent-reach", "doctor")[0]
+                    active = re.sub(r"[^a-z0-9]", "", str(self.agent_reach.get("active_backend") or "").lower())
+                    active = {"opencli": "opencli", "twittercli": "twitter-cli", "twitter": "twitter-cli"}.get(active)
+                    if active in order:
+                        order.remove(active)
+                        order.insert(0, active)
+                except (BackendError, BackendSetupError, NetworkError, SearchUnsupported, PostMissing):
+                    self.agent_reach = None
+        self._order = order
+        return list(order)
+
+    # ---- 读取 ----
+    def _items(self, tool: str, sub: str, raws: list[dict]) -> list[Item]:
+        items: list[Item] = []
+        bad = 0
+        for raw in raws:
+            if is_retweet(tool, raw):
+                self.stats["retweets_skipped"] += 1
+                continue
+            item = to_item(tool, sub, raw)
+            if item is None:
+                bad += 1
+            else:
+                items.append(item)
+        self.stats["items_invalid"] += bad
+        if bad and bad == len(raws):
+            raise BackendError(f"{tool} {sub} 返回的 {bad} 条结果都缺少编号或正文：输出格式可能变了")
+        return items
+
+    def search(self, tool: str, query: str, limit: int) -> list[Item]:
+        sub = SEARCH_SUB[tool]
+        return self._items(tool, sub, self.call(tool, sub, query=query, count=limit))
+
+    def timeline(self, tool: str, user: str, limit: int) -> list[Item]:
+        sub = TIMELINE_SUB[tool]
+        return self._items(tool, sub, self.call(tool, sub, user=user, count=limit))
+
+    def fetch_post(self, xurl: XUrl, thread: bool = False) -> Document:
+        """读一条帖子（x save --adapter cli）。只认编号对得上的那一条；正文只有一个短链接时再读一次长文。"""
+        tool = self.order()[0]
+        pid = clean_post_id(xurl.post_id)
+        sub = READ_SUB[tool]
+        self.plan(2)                                       # 最多两次：帖子本身，加可能的长文
+        try:
+            raws = self.call(tool, sub, post_id=pid)
+        except PostMissing as exc:
+            return status_doc(xurl, exc.status, str(exc), adapter="cli")
+        except BackendError as exc:
+            return status_doc(xurl, "error", f"工具出错：{exc}", adapter="cli")
+        if not raws:
+            return status_doc(xurl, "not_found", f"{tool} 没有返回这条帖子：可能不存在、已删除或受保护", adapter="cli")
+        raw = next((r for r in raws if str(r.get("id") or "").strip() == pid), None)
+        if raw is None:
+            return status_doc(xurl, "error", f"{tool} 返回的不是这条帖子（编号对不上），没有保存", adapter="cli")
+        text = str(raw.get("text") or "")
+        doc = _twitter_doc(raw, tool, sub) if tool == "twitter-cli" else _opencli_doc(raw, tool, sub)
+        if doc.author_handle is None and xurl.user and xurl.user != "i":
+            doc.author_handle, doc.url = xurl.user, xurl.canonical
+        if thread:
+            doc.warnings.append("--thread 在 cli 适配器下暂不支持：只保存了这一条")
+        is_article = bool(_TCO_ONLY.fullmatch(text)) or bool(raw.get("articleText") or raw.get("articleTitle"))
+        if not is_article:
+            truncated = text.rstrip().endswith(("…", "..."))
+            doc.completeness = "full" if (text.strip() and not truncated) else "partial"
+            if truncated:
+                doc.flags.append("text_may_be_truncated")
+            if not text.strip():
+                doc.warnings.append("工具没有返回正文")
+            return doc
+        return self._with_article(doc, tool, pid, raw)
+
+    def _with_article(self, doc: Document, tool: str, pid: str, raw: Mapping) -> Document:
+        title, body = raw.get("articleTitle"), raw.get("articleText")
+        if not (isinstance(body, str) and body.strip()):
+            try:
+                got = self.call(tool, "article", post_id=pid)
+                first = got[0] if got else {}
+                title = first.get("title") or first.get("articleTitle")
+                body = first.get("content") or first.get("articleText")
+            except (PostMissing, BackendError, SearchUnsupported) as exc:
+                log.debug("读长文失败：%s", exc)
+                body = None
+        if not (isinstance(body, str) and body.strip()):
+            doc.completeness = "partial"
+            doc.flags.append("article_link_only")
+            doc.warnings.append("这是长文（Article），但工具没有取到正文：只保存了短链接。"
+                                "要完整内容，请在浏览器里打开帖子另存为 .mhtml，再用 --html 交给本工具")
+            return doc
+        media = [b for b in doc.blocks if b.type in ("image", "video", "gif")]
+        doc.source_type = "x_article"
+        doc.title = str(title).strip() or None if title else None
+        doc.blocks = _paragraphs(body) + media
+        doc.completeness = "full"
+        doc.flags.append("order_unverified")               # 工具给的是纯文字：图文的先后顺序不知道，媒体统一放在文字之后
+        doc.extra = {**doc.extra, "command": f"{doc.extra.get('command')}+article"}
+        return doc
+
+    # ---- doctor ----
+    def doctor(self) -> tuple[str, str]:
+        """(状态, 说明)。最多执行 agent-reach doctor 和 twitter status 各一次；不读任何帖子，不取账号信息。"""
+        try:
+            order = self.order()
+        except BackendNotInstalled:
+            return "未安装", "没有找到 opencli 或 twitter（见 README“用本机已登录的会话检索”）"
+        tool = order[0]
+        reported = str((self.agent_reach or {}).get("status") or "")
+        if reported and not re.fullmatch(r"[A-Za-z_-]{1,20}", reported):       # 只显示像状态词的值，别的一概不显示
+            reported = "unknown"
+        note = f"agent-reach 报告 {reported}" if reported else ""
+        if tool == "twitter-cli":
+            try:
+                ok = self.call("twitter-cli", "status")[0]["authenticated"]
+            except BackendNotLoggedIn:
+                return "未登录", "twitter-cli：缺少登录信息，或会话已失效"
+            except (BackendError, NetworkError, SearchUnsupported, PostMissing) as exc:
+                return "不可用", f"twitter-cli：{exc}"
+            return ("可用", "twitter-cli（已登录）；只读") if ok else ("未登录", "twitter-cli：twitter status 报告未登录")
+        if reported:
+            good = reported.lower() == "ok"
+            return ("可用" if good else "不可用"), f"opencli（{note}）；只读"
+        return "已安装", "opencli；登录状态要到第一次检索才知道"

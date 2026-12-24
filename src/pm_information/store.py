@@ -1,6 +1,7 @@
 """本地存储：每个 Document 一份 JSON 和一份 Markdown，按编号去重，另有一份清单。
 
 同一编号只存一份：内容没变不重写；新内容不如已有的完整（例如已有 full，又来一份 partial）时保留已有的。
+完整度相同时再看适配器：保存的网页和官方 API（结构最全）> 本机会话后端（纯文字）> 嵌入接口（可能被截断）。
 """
 
 from __future__ import annotations
@@ -16,6 +17,11 @@ from .model import Document, now_iso
 from .render import to_markdown
 
 _RANK = {"full": 2, "partial": 1}
+_ADAPTER_RANK = {"oembed": 1, "cli": 2}                    # 其余（html、api、markdown……）都是 3
+
+
+def _rank(completeness: str | None, adapter: str | None) -> tuple[int, int]:
+    return _RANK.get(completeness or "", 0), _ADAPTER_RANK.get(adapter or "", 3)
 
 
 @dataclass
@@ -71,7 +77,7 @@ class Store:
         if prev and prev.get("status") == "ok" and json_path.is_file():
             if prev.get("content_hash") == entry["content_hash"]:
                 return SaveResult("unchanged", key, json_path, md_path)
-            if _RANK.get(prev.get("completeness"), 0) > _RANK.get(doc.completeness, 0):
+            if _rank(prev.get("completeness"), prev.get("adapter")) > _rank(doc.completeness, doc.adapter):
                 return SaveResult("kept_existing", key, json_path, md_path)
             action = "updated"
         else:

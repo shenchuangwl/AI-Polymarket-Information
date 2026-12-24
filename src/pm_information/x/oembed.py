@@ -43,11 +43,12 @@ def _parse_date(text: str) -> str | None:
         return None
 
 
-def status_doc(xurl: XUrl, status: str, note: str = "", http_status: int | None = None) -> Document:
+def status_doc(xurl: XUrl, status: str, note: str = "", http_status: int | None = None,
+               adapter: str = "oembed") -> Document:
     """没有正文的结果（不可用、不存在、不是帖子、出错）也用 Document 表示，状态写清楚。"""
     doc_id = xurl.post_id or "url-" + hashlib.sha256(xurl.original.encode()).hexdigest()[:12]
     doc = Document(doc_id=doc_id, source_type="x_post", url=xurl.canonical or xurl.original, status=status,
-                   adapter="oembed", completeness="partial", fetched_at=now_iso(), author_handle=xurl.user)
+                   adapter=adapter, completeness="partial", fetched_at=now_iso(), author_handle=xurl.user)
     if note:
         doc.warnings.append(note)
     if http_status is not None:

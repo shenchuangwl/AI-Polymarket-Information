@@ -26,6 +26,7 @@ cost_per_post_usd = 0.005             # 官方 API 每读一条帖子的费用
 max_cost_usd = 1.0                    # x search 的费用上限，命令行 --max-cost-usd 优先
 search_max_results = 20               # 每个关键词最多取回多少条（10–100）
 default_timeframe = "all"             # 5m | 15m | all
+search_source = "auto"                # x search 的来源：auto | links | api | cli。auto 不会自己选 cli，除非下面 [x.cli] enabled = true
 
 [x.keywords]
 "5m" = ["polymarket crypto 5min", "polymarket btc 5min", "polymarket bitcoin 5min"]
@@ -39,6 +40,51 @@ default_timeframe = "all"             # 5m | 15m | all
 "bitcoin" = 'btc|bitcoin|比特币'
 "crypto" = 'crypto|btc|bitcoin|eth\b|ethereum|solana|\bsol\b|xrp|加密|比特币|以太坊'
 "polymarket" = 'polymarket|poly\s*market'
+
+# 可选：通过本机已安装的第三方命令行工具（OpenCLI 或 twitter-cli），用你自己已登录的 X 会话读取（只读）。默认关闭
+[x.cli]
+enabled = false                       # true 时，没有令牌、没给 --links 的 x search 会自动走这条途径
+backend = "auto"                      # auto | opencli | twitter-cli。auto：先问 agent-reach doctor，问不到就看本机装了哪个
+min_interval_seconds = 6              # 相邻两次调用的最小间隔；低于 2 按 2 算
+timeout_seconds = 120                 # 单次调用的超时
+max_calls_per_run = 30                # 一条命令最多调用多少次，超过就拒绝执行
+fallback_accounts = ["Polymarket"]    # 站内搜索不可用时改读这些公开账号的最近帖子，再在本地按关键词过滤
+fallback_limit = 20                   # 每个后备账号读最近多少条
+save = "matched"                      # 取回的帖子存不存进本地资料库：matched（命中的）| all | none
+
+# 发给 X 的检索词可以和本地过滤用的关键词不同：按周期各写一组；不写就用上面的 x.keywords
+[x.cli.remote_queries]
+
+# pm-info x collect：定时采集并整理成要点清单
+[x.collect]
+queries = []                          # 发给 X 的检索词；留空就用所选周期的 x.keywords
+accounts = []                         # 另外要读最近帖子的公开账号（不带 @）
+hours_window = 48                     # 只保留最近多少小时内发布的帖子
+search_limit = 20                     # 每个检索词取回多少条（1–100）
+account_posts_limit = 10              # 每个账号读最近多少条（1–100）
+item_count_max = 15                   # 要点清单最多多少条
+noise_handles = []                    # 这些账号的帖子不要
+noise_pattern = 'giveaway|抽奖|promo ?code|优惠码|referral code|邀请码|join (?:my|our) (?:telegram|discord)'
+
+# 类别按顺序匹配，命中第一个就归入；都不命中的归“其他”，排在后面（正则，忽略大小写）
+[[x.collect.categories]]
+name = "短周期策略"
+pattern = '(?<![0-9])(?:5|15)\s*-?\s*(?:m|min|mins|minute|minutes)(?![a-z])|(?:5|15|五|十五)\s*分钟|up\s*/?\s*down|涨跌|pair[ _-]?cost|配对成本|arbitrage|套利|scalp|剥头皮|hedg|对冲'
+[[x.collect.categories]]
+name = "钱包与盈利"
+pattern = '0x[0-9a-fA-F]{40}|wallet|钱包|profit|\bpnl\b|盈利|利润|赚了|made \$|win ?rate|胜率|leaderboard|排行榜|whale|巨鲸'
+[[x.collect.categories]]
+name = "机器人与工具"
+pattern = '\bbots?\b|机器人|open[- ]?source|开源|github\.com|\bsdk\b|\bapi\b|脚本|工具|dashboard|看板|tracker'
+[[x.collect.categories]]
+name = "手续费与规则"
+pattern = '\bfees?\b|手续费|费率|rebate|返佣|taker|规则|resolution|结算|oracle|预言机|chainlink|dispute|争议'
+[[x.collect.categories]]
+name = "做市与流动性"
+pattern = 'market[- ]?mak|做市|liquidity|流动性|spread|价差|order ?book|订单簿|盘口|\bmaker\b|挂单'
+[[x.collect.categories]]
+name = "行情评论"
+pattern = '\bbtc\b|bitcoin|比特币|\beth\b|ethereum|以太坊|solana|\bsol\b|\bxrp\b|行情|bull|bear|pump|dump|上涨|下跌|暴跌|波动|volatil'
 
 [notion]
 api_base = "https://api.notion.com/v1"

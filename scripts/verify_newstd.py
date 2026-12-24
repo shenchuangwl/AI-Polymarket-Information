@@ -5,10 +5,13 @@
   python scripts/verify_newstd.py                 # 全部步骤；GitHub 步骤需要环境变量 GITHUB_TOKEN
   python scripts/verify_newstd.py --quick         # GitHub 只采集前 40 个候选（几分钟内跑完）
   python scripts/verify_newstd.py --skip-github   # 不做 GitHub 步骤
+  python scripts/verify_newstd.py --x-backend auto   # 另外用本机已登录的 X 会话检索一遍（可选；默认 off，不启动任何第三方工具）
 
 步骤与判定：
   1 doctor            必需的接口可用
   2 x-search          无令牌时给出清楚的提示（退出码 2）；用链接清单检索两个关键词，至少命中 1 条，每条链接都有明确状态
+    x-cli-search      （可选，--x-backend 启用）经本机会话后端检索同样两个关键词：退出码 0，每行有状态且来源以 cli: 开头，
+                      至少命中 1 条；再用官方嵌入接口逐条核对命中的链接。摘要里写明方式：search 或 timeline_fallback
   3 x-batch           把清单里的帖子保存到本地资料库
   4 html-notion       用 HTML 适配器解析自带的样例网页，--dry-run 生成 Notion 请求并通过限制检查
   5 evidence          生成证据包，引用检查能通过，也能发现写错的数字
@@ -50,12 +53,51 @@ def rows(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
+def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | None, dict]:
+    """可选步骤：经本机会话后端检索两个关键词，再用官方嵌入接口逐条核对命中的链接。返回（是否通过，摘要）。
+
+    摘要只有计数、工具名和方式，不含帖子正文、账号名和路径。用了时间线后备时方式写 timeline_fallback，
+    不能当成“站内搜索通过”。没有启用、没装工具或没登录时返回 None（记为跳过）。"""
+    if backend == "off":
+        return None, {"reason": "没有用 --x-backend 启用"}
+    out.mkdir(parents=True, exist_ok=True)
+    conf = out / "x_backend.toml"
+    conf.write_text(f'[x.cli]\nbackend = "{backend}"\n', encoding="utf-8")
+    cli_csv = out / "x" / "search_results_cli.csv"
+    code, text = run(out, "--config", str(conf), "x", "search", *sum((["--query", q] for q in QUERIES), []),
+                     "--source", "cli", "--out", str(cli_csv))
+    if code == 2 and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")):
+        return None, {"reason": "本机没有可用的工具，或工具没有登录", "exit_code": code, "backend": backend}
+    found = rows(cli_csv) if cli_csv.is_file() else []
+    sources = sorted({r["source"] for r in found})
+    timeline = any(src.rsplit(":", 1)[-1] in ("tweets", "user-posts") for src in sources)
+    matched = len({r["post_id"] for r in found if r["matched"] == "yes"})
+    verify_csv = out / "x" / "verify_links_cli.csv"
+    code_v, verified = -1, []
+    if code == 0 and matched:                              # 用官方嵌入接口独立核对：这些帖子确实存在且公开
+        code_v, _ = run(out, "x", "verify-links", str(out / "x" / "search_links.txt"), "--out", str(verify_csv))
+        verified = rows(verify_csv) if verify_csv.is_file() else []
+    link_statuses: dict[str, int] = {}
+    for r in verified:
+        link_statuses[r["status"]] = link_statuses.get(r["status"], 0) + 1
+    passed = (code == 0 and matched >= 1 and bool(verified) and all(r["status"] for r in verified)
+              and all(r["status"] and r["source"].startswith("cli:") for r in found))
+    return passed, {"exit_code": code, "backend": backend,
+                    "tools": sorted({src.split(":")[1] for src in sources if src.count(":") >= 2}),
+                    "mode": "timeline_fallback" if timeline else "search",
+                    "posts": len({r["post_id"] for r in found}), "matched_posts": matched,
+                    "matched_by_query": {q: len({r["post_id"] for r in found if r["query"] == q}) for q in QUERIES},
+                    "verify_links_exit_code": code_v, "link_statuses": link_statuses}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="按新标准复现验证（5 分钟）")
     ap.add_argument("--out-dir", default="out/verify_newstd", help="输出目录")
     ap.add_argument("--links", default=str(ROOT / "examples" / "newstd_x_links_5min.txt"), help="X 帖子链接清单")
     ap.add_argument("--quick", action="store_true", help="GitHub 只采集前 40 个候选")
     ap.add_argument("--skip-github", action="store_true", help="不做 GitHub 步骤")
+    ap.add_argument("--x-backend", choices=["off", "auto", "opencli", "twitter-cli"], default="off",
+                    help="另外用本机已登录的 X 会话检索一遍（只读）。默认 off：不启动任何第三方工具")
     args = ap.parse_args()
     out = Path(args.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -93,6 +135,9 @@ def main() -> int:
     step("x-search", hint_ok and code == 0 and matched >= 1 and all(r["status"] for r in checked),
          {"no_token_exit_code": code_nt, "official_api_search": "未验证（没有令牌）", "links": len(checked),
           "link_statuses": statuses, "matched_posts": matched, "matched_by_query": by_query})
+
+    # 2b x-cli-search（可选）：只有明确用 --x-backend 启用才会用到本机已登录的 X 会话
+    step("x-cli-search", *cli_search_step(out, args.x_backend))
 
     # 3 x-batch
     code, text = run(out, "x", "batch", args.links)

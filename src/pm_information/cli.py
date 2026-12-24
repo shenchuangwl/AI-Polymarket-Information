@@ -24,7 +24,7 @@ from .model import Document
 from .store import Store, write_atomic
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_CHECK = 0, 1, 2, 3, 4
-STATUS_TEXT = {"ok": "成功", "unavailable": "不可用（作者限制，嵌入接口返回 403）", "not_found": "不存在或已删除",
+STATUS_TEXT = {"ok": "成功", "unavailable": "不可用（作者限制或帖子受保护）", "not_found": "不存在或已删除",
                "not_a_post": "不是帖子地址", "error": "出错"}
 
 
@@ -41,9 +41,11 @@ def say(*parts: Any, err: bool = False) -> None:
 
 
 class Context:
-    def __init__(self, args: argparse.Namespace, transport=None, sleep=None):
+    def __init__(self, args: argparse.Namespace, transport=None, sleep=None, runner=None, which=None):
         self.args = args
         self.sleep = sleep
+        self.runner, self.which = runner, which
+        self._backend = None
         if os.environ.get("PM_INFO_NO_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
             config_mod.load_env_file(".env")              # PM_INFO_NO_DOTENV=1：不读 .env（验证“没有令牌”时用）
         config_mod.register_known_secrets()               # 用不用得到都先登记，任何输出里出现都会被替换
@@ -64,6 +66,16 @@ class Context:
     def x_http(self) -> Http:
         gap = float(config_mod.get(self.cfg, "x.min_interval_seconds", 0.5))
         return self.http({"publish.x.com": gap, "api.x.com": 1.0})
+
+    def x_backend(self):
+        """可选的本机会话后端。只有使用者明确选择（--source cli、--adapter cli、x collect，或配置里开启）时才会建。"""
+        if self._backend is None:
+            from .x.cli_backend import CliBackend
+            extra = {"sleep": self.sleep} if self.sleep is not None else {}
+            self._backend = CliBackend(self.cfg, runner=self.runner, which=self.which, **extra)
+            if self._backend.gap_raised:
+                say(f"提示：x.cli.min_interval_seconds 低于 2 秒，按 {self._backend.gap:g} 秒执行", err=True)
+        return self._backend
 
     def store(self) -> Store:
         return Store(self.out)
@@ -128,13 +140,28 @@ def cmd_doctor(ctx: Context) -> int:
         rows.append(("Notion API", "未配置", "没有 NOTION_TOKEN：--to notion 只能用 --dry-run"))
     rows.append(("X 官方 API", "已配置（未调用，避免产生费用）" if config_mod.secret("X_BEARER_TOKEN") else "未配置",
                  "只有 --adapter api 和 x search 会用到"))
+    rows.append(("X 本机后端", *_backend_state(ctx)))          # 可选途径：不影响结论和退出码
     for name, state, detail in rows:
         say(f"{name:<12} {state:<8} {detail}")
     say("结论：" + ("有必需的接口不可用，请检查网络或代理设置" if failed else "必需的接口全部可用"))
     return EXIT_UNAVAILABLE if failed else EXIT_OK
 
 
+def _backend_state(ctx: Context) -> tuple[str, str]:
+    """doctor 的“X 本机后端”一行。没启用时不查找工具、不启动任何进程；启用后也不读任何帖子。"""
+    if not config_mod.get(ctx.cfg, "x.cli.enabled", False):
+        return "未启用", "可选：用 --source cli、--adapter cli，或在自己的配置里设 [x.cli] enabled = true（会用到你已登录的 X 会话，只读）"
+    from .x.cli_backend import BackendSetupError
+    try:
+        return ctx.x_backend().doctor()
+    except BackendSetupError as exc:
+        return "不可用", str(exc).splitlines()[0]
+
+
 # ---------------------------------------------------------------- x
+
+SOURCE_LINE = "来源：本机 {tool}（你已登录的 X 会话，只读）"
+
 
 def _describe(doc: Document) -> str:
     parts = [f"状态：{STATUS_TEXT.get(doc.status, doc.status)}"]
@@ -177,6 +204,10 @@ def _fetch_doc(ctx: Context, url: str, adapter: str, html: str | None, thread: b
             if exc.status in (401, 403):
                 raise UsageError(str(exc)) from exc
             raise
+    if adapter == "cli":
+        if html:
+            raise UsageError("--adapter cli 不能和 --html 一起用")
+        return ctx.x_backend().fetch_post(xurl, thread=thread)
     raise UsageError(f"不认识的适配器：{adapter}")
 
 
@@ -215,6 +246,8 @@ def cmd_x_save(ctx: Context) -> int:
     adapter = a.adapter or ("html" if a.html else "oembed")
     doc = _fetch_doc(ctx, a.url, adapter, a.html, a.thread)
     quiet = a.dry_run                                      # --dry-run 时标准输出只放 JSON，说明文字走标准错误
+    if adapter == "cli" and doc.status != "not_a_post":
+        say(SOURCE_LINE.format(tool=ctx.x_backend().order()[0]), err=quiet)
     say(f"{doc.url or a.url}", err=quiet)
     say(_describe(doc), err=quiet)
     for w in doc.warnings:
@@ -293,6 +326,40 @@ def cmd_x_verify(ctx: Context) -> int:
     return EXIT_OK
 
 
+SEARCH_SOURCES = ("auto", "links", "api", "cli")
+
+
+def _search_source(ctx: Context, token: str | None) -> str:
+    """x search 走哪个来源。auto 的顺序：链接清单 → 官方 API（有令牌）→ 本机会话后端（已在配置里开启）。"""
+    a, cfg = ctx.args, ctx.cfg
+    source = a.source or config_mod.get(cfg, "x.search_source", "auto")
+    if source not in SEARCH_SOURCES:
+        raise config_mod.ConfigError(f"x.search_source 的取值不认识：{str(source)[:40]!r}（可用：{'、'.join(SEARCH_SOURCES)}）")
+    if source == "cli" and a.links:
+        raise UsageError("--source cli 不能和 --links 一起用：要么用本机会话检索，要么用链接清单")
+    if source == "links" and not a.links:
+        raise UsageError("--source links 需要同时给出 --links 链接清单.txt")
+    if source == "api" and a.links:
+        raise UsageError("--source api 不能和 --links 一起用")
+    if source == "api" and not token:
+        raise UsageError("--source api 需要环境变量 X_BEARER_TOKEN（官方 API 按量计费）")
+    if source != "auto":
+        return source
+    if a.links:
+        return "links"
+    if token:
+        return "api"
+    if config_mod.get(cfg, "x.cli.enabled", False):
+        return "cli"
+    raise UsageError(
+        "没有 X_BEARER_TOKEN，无法调用官方搜索接口（本工具默认不抓取网页，也不使用登录会话）。三种办法：\n"
+        "  1. 在 .env 里设置 X_BEARER_TOKEN（官方 API 按量计费，每读一条帖子约 "
+        f"{config_mod.get(cfg, 'x.cost_per_post_usd')} 美元）；\n"
+        "  2. 把你整理的帖子链接存成文本文件（每行一个），再运行：pm-info x search --links 链接清单.txt；\n"
+        "  3. 加 --source cli：通过本机已安装的 opencli 或 twitter-cli 检索（会使用你本机已登录的 X 会话，只读，"
+        "见 README“用本机已登录的会话检索”）")
+
+
 def cmd_x_search(ctx: Context) -> int:
     from .x import search as xs
     a, cfg = ctx.args, ctx.cfg
@@ -305,7 +372,10 @@ def cmd_x_search(ctx: Context) -> int:
     token = config_mod.secret("X_BEARER_TOKEN")
     out = Path(a.out) if a.out else ctx.out / "x" / "search_results.csv"
     say("关键词：" + "；".join(queries))
-    if a.links:
+    source = _search_source(ctx, token)
+    if source == "cli":
+        return _x_search_cli(ctx, queries, timeframe, variants, out)
+    if source == "links":
         links = xs.read_links(a.links)
         if not links:
             raise UsageError(f"链接清单是空的：{a.links}")
@@ -323,12 +393,6 @@ def cmd_x_search(ctx: Context) -> int:
         say(f"结果表：{out}；链接检查表：{checked}")
         _raise_for_link_errors(checks)
         return EXIT_OK
-    if not token:
-        raise UsageError(
-            "没有 X_BEARER_TOKEN，无法调用官方搜索接口（本工具不抓取网页）。两种办法：\n"
-            "  1. 在 .env 里设置 X_BEARER_TOKEN（官方 API 按量计费，每读一条帖子约 "
-            f"{config_mod.get(cfg, 'x.cost_per_post_usd')} 美元）；\n"
-            "  2. 把你整理的帖子链接存成文本文件（每行一个），再运行：pm-info x search --links 链接清单.txt")
     max_results = int(a.max_results or config_mod.get(cfg, "x.search_max_results", 20))
     limit = float(a.max_cost_usd if a.max_cost_usd is not None else config_mod.get(cfg, "x.max_cost_usd", 1.0))
     try:
@@ -351,6 +415,92 @@ def cmd_x_search(ctx: Context) -> int:
         raise
     write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
     say(f"来源：X 官方 API。取回 {len(rows)} 条。结果表：{out}")
+    return EXIT_OK
+
+
+SAVE_MODES = ("matched", "all", "none")
+SAVE_NOTES = {"created": "新存", "updated": "更新", "unchanged": "没有变化", "kept_existing": "保留已有的更完整版本"}
+
+
+def _save_mode(ctx: Context) -> str:
+    mode = getattr(ctx.args, "save", None) or config_mod.get(ctx.cfg, "x.cli.save", "matched")
+    if mode not in SAVE_MODES:
+        raise config_mod.ConfigError(f"x.cli.save 的取值不认识：{str(mode)[:40]!r}（可用：{'、'.join(SAVE_MODES)}）")
+    return mode
+
+
+def _store_items(ctx: Context, items: list, mode: str) -> str:
+    """把后端取回的帖子存进本地资料库，返回一句计数说明。"""
+    if mode == "none":
+        return "本地资料库：没有保存（--save none）"
+    store = ctx.store()
+    counts = dict.fromkeys(SAVE_NOTES, 0)
+    for item in items:
+        counts[store.save(item.doc).action] += 1
+    return f"本地资料库（--save {mode}）：" + "，".join(f"{SAVE_NOTES[k]} {v} 条" for k, v in counts.items())
+
+
+def _since(value: str | None) -> str | None:
+    if not value:
+        return None
+    from datetime import datetime
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise UsageError(f"--since 要写成 YYYY-MM-DD，例如 2026-12-01：{value!r}") from None
+
+
+def _x_search_cli(ctx: Context, queries: list[str], timeframe: str, variants: dict, out: Path) -> int:
+    """x search 的第三个来源：本机会话后端。本地过滤和结果表的规则与链接清单路径相同。"""
+    from .x import cli_backend as cb
+    from .x import search as xs
+    a, cfg = ctx.args, ctx.cfg
+    xc = config_mod.get(cfg, "x.cli", {}) or {}
+    mode, since = _save_mode(ctx), _since(a.since)
+    remote = [cb.clean_query(q) for q in (a.query or xs.remote_queries_for(cfg, timeframe))]
+    fallback = [cb.clean_handle(u) for u in xc.get("fallback_accounts") or []]
+    limit = max(1, min(int(a.max_results or config_mod.get(cfg, "x.search_max_results", 20)), 100))
+    backend = ctx.x_backend()
+    order = backend.order()
+    backend.plan(len(remote) + len(order) - 1 + len(fallback))        # 最坏情况：每个工具各试一次，再读后备账号
+    if remote != queries:
+        say("发给 X 的检索词：" + "；".join(remote))
+    say(SOURCE_LINE.format(tool=order[0]) + f"。将发起 {len(remote)} 次检索，相邻两次间隔 {backend.gap:g} 秒")
+    links_path = out.with_name("search_links.txt")
+    got = xs.CliGather()
+
+    def write() -> tuple[list[dict], list, list, int, int]:
+        items = xs.unique_items(got.items)
+        kept = [i for i in items if not (since and i.doc.published_at and i.doc.published_at[:10] < since)]
+        undated = sum(1 for i in kept if since and not i.doc.published_at)
+        rows, matched = xs.cli_rows(kept, queries, variants)
+        write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
+        write_atomic(links_path, "".join(f"{i.doc.url}\n" for i in matched))
+        return rows, matched, kept, len(items) - len(kept), undated
+
+    try:
+        xs.gather_cli(backend, remote, limit, fallback_accounts=fallback,
+                      fallback_limit=int(xc.get("fallback_limit", 20)), into=got, notify=say)
+    except (NetworkError, cb.BackendSetupError):           # 限流、超时、未登录、没有后备：已取回的先写下来再报错
+        if got.items:
+            rows, _, kept, _, _ = write()
+            say(f"出错前已取回 {len(kept)} 条，已写入结果表：{out}", err=True)
+        raise
+    rows, matched, kept, too_old, undated = write()
+    if since:
+        say(f"早于 {since} 的 {too_old} 条已去掉" + (f"；有 {undated} 条发布时间不明，照常保留" if undated else ""))
+    say(f"取回 {len(kept)} 条帖子（去重后），命中关键词 {len(matched)} 条。"
+        + ("方式：账号时间线加本地过滤（不是全站搜索）" if got.fallback_accounts else "方式：站内搜索"))
+    for q in queries:
+        say(f"  {q}：{sum(1 for r in rows if r['query'] == q)} 条")
+    say(_store_items(ctx, {"matched": matched, "all": kept, "none": []}[mode], mode))
+    say(f"结果表：{out}；命中帖子的链接清单：{links_path}")
+    for failure in got.failures:
+        say(f"失败：{failure}", err=True)
+    if got.failures and got.ok_calls == 0:
+        raise NetworkError(f"{len(got.failures)} 次调用全部失败：{got.failures[0]}")
+    if got.failures:
+        raise CheckFailed(f"有 {len(got.failures)} 次调用失败，其余结果已写入结果表")
     return EXIT_OK
 
 
@@ -584,7 +734,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = x.add_parser("save", help="保存一条帖子")
     p.add_argument("url", help="帖子链接，可带 ?s=20 等参数")
     p.add_argument("--html", help="自己从浏览器保存的网页文件（.mhtml、.html 或复制的 outerHTML）")
-    p.add_argument("--adapter", choices=["oembed", "html", "api"], help="默认 oembed；给了 --html 就用 html；api 会产生费用")
+    p.add_argument("--adapter", choices=["oembed", "html", "api", "cli"],
+                   help="默认 oembed；给了 --html 就用 html；api 会产生费用；cli 通过本机已安装的第三方工具、用你已登录的 X 会话读取（只读）")
     p.add_argument("--thread", action="store_true", help="把同一作者紧跟着的回帖一起并入（只对 html 适配器有效）")
     p.add_argument("--to", choices=["local", "notion"], default="local", help="保存到本地（默认）或同时写入 Notion")
     p.add_argument("--dry-run", action="store_true", help="只输出将要保存或发送的内容，不写入、不联网写 Notion")
@@ -597,12 +748,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file", help="链接清单，每行一个")
     p.add_argument("--out", help="结果表路径（CSV）")
     p.set_defaults(func=cmd_x_verify)
-    p = x.add_parser("search", help="关键词检索（有令牌用官方 API；没有令牌用链接清单）")
+    p = x.add_parser("search", help="关键词检索（链接清单、官方 API，或可选的本机会话后端）")
     p.add_argument("--query", action="append", help="关键词，可重复；不写就用配置里的默认关键词")
     p.add_argument("--timeframe", choices=["5m", "15m", "all"], help=tf_help)
     p.add_argument("--links", help="自己整理的帖子链接清单：逐条走官方嵌入接口，再按关键词过滤")
+    p.add_argument("--source", choices=list(SEARCH_SOURCES),
+                   help="来源：auto（默认）| links | api | cli。cli 会使用你本机已登录的 X 会话（只读），默认不会自动选它")
+    p.add_argument("--save", choices=list(SAVE_MODES), help="--source cli 取回的帖子存不存进本地资料库，默认 matched（只存命中的）")
+    p.add_argument("--since", help="--source cli：只保留这一天（YYYY-MM-DD，UTC）及以后发布的帖子，在本地筛")
     p.add_argument("--max-cost-usd", type=float, help="官方 API 的费用上限，默认 1 美元")
-    p.add_argument("--max-results", type=int, help="每个关键词最多取回多少条（10–100）")
+    p.add_argument("--max-results", type=int, help="每个关键词最多取回多少条（官方 API 10–100；cli 1–100）")
     p.add_argument("--out", help="结果表路径（CSV）")
     p.set_defaults(func=cmd_x_search)
 
@@ -658,7 +813,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _service_exit(exc: Exception) -> int:
-    """X、Notion、GitHub 的接口错误按 HTTP 状态分：401 是令牌问题（2）；429 和 5xx 是接口不可用（3）；其余是运行错误（1）。"""
+    """X、Notion、GitHub 的接口错误按 HTTP 状态分：401 是令牌问题（2）；429 和 5xx 是接口不可用（3）；其余是运行错误（1）。
+    本机会话后端的前提问题（没装、没登录、参数不合规、超过调用上限）是 2。"""
+    if any(c.__name__ == "BackendSetupError" for c in type(exc).__mro__):
+        return EXIT_USAGE
     if type(exc).__name__ in ("XApiError", "NotionError", "GitHubError"):
         status = getattr(exc, "status", None)
         if status == 401:
@@ -668,13 +826,13 @@ def _service_exit(exc: Exception) -> int:
     return EXIT_ERROR
 
 
-def main(argv: list[str] | None = None, transport=None, sleep=None) -> int:
-    """transport 和 sleep 只给离线测试用：换掉真实网络和真实等待。"""
+def main(argv: list[str] | None = None, transport=None, sleep=None, runner=None, which=None) -> int:
+    """transport、sleep、runner、which 只给离线测试用：换掉真实网络、真实等待和本机的第三方工具。"""
     args = build_parser().parse_args(argv)
     setup(args.verbose)
     ctx = None
     try:
-        ctx = Context(args, transport, sleep)
+        ctx = Context(args, transport, sleep, runner, which)
         return args.func(ctx)
     except (UsageError, config_mod.ConfigError) as exc:
         print(redact(f"参数错误：{exc}"), file=sys.stderr)

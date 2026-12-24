@@ -63,3 +63,29 @@ def test_markdown_keeps_order_and_marks_video():
                                    "[视频 9]", "> 引用帖 @q", "> quoted")]
     assert order == sorted(order) and "amplify_video_thumb" not in md and "**b**" in md
     assert "2. n2\n\nsee [site]" in md                                           # 列表后面空一行
+
+
+def _copy(adapter: str, completeness: str, text: str) -> Document:
+    return Document(doc_id=PID, source_type="x_post", url=f"https://x.com/u/status/{PID}", adapter=adapter,
+                    completeness=completeness, author_handle="u", blocks=[Block("paragraph", [Span(text)])])
+
+
+def test_adapter_priority_decides_between_copies_of_equal_completeness(tmp_path):
+    """完整度相同时看适配器：html = api > cli > oembed。后存的不如已有的就保留已有的。"""
+    store = Store(tmp_path / "a")
+    assert store.save(_copy("oembed", "partial", "cut off…")).action == "created"
+    assert store.save(_copy("cli", "partial", "the whole text from the listing")).action == "updated"     # cli 覆盖 oembed
+    assert store.save(_copy("oembed", "partial", "cut off…")).action == "kept_existing"                  # oembed 不覆盖 cli
+    assert store.load(PID).plain_text() == "the whole text from the listing"
+    store = Store(tmp_path / "b")
+    store.save(_copy("html", "full", "rich structure"))
+    assert store.save(_copy("cli", "full", "plain words")).action == "kept_existing"                     # cli 不覆盖 html
+    assert store.load(PID).adapter == "html"
+    store = Store(tmp_path / "c")
+    store.save(_copy("cli", "full", "plain words"))
+    assert store.save(_copy("html", "full", "rich structure")).action == "updated"                       # html 覆盖 cli
+    assert store.save(_copy("api", "full", "from the api")).action == "updated"                          # 同级：后存的生效
+    store = Store(tmp_path / "d")
+    store.save(_copy("html", "partial", "half parsed"))
+    assert store.save(_copy("cli", "full", "complete")).action == "updated"                              # 完整度优先于适配器
+    assert store.save(_copy("cli", "full", "complete")).action == "unchanged"

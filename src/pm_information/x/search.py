@@ -1,7 +1,9 @@
-"""关键词检索与链接检查。
+"""关键词检索与链接检查。三个来源，结果表的格式相同：
 
-- 有 X_BEARER_TOKEN：调用官方“最近 7 天搜索”，执行前估算费用，超过上限就拒绝。
-- 没有令牌：不抓取网页。改为读取用户整理的链接清单，逐条走官方嵌入接口，再按关键词过滤。
+- 链接清单（--links）：读取用户整理的链接，逐条走官方嵌入接口，再按关键词过滤。不抓取网页。
+- 官方 API（有 X_BEARER_TOKEN）：调用官方“最近 7 天搜索”，执行前估算费用，超过上限就拒绝。
+- 本机会话后端（可选，默认关闭）：通过本机已安装的第三方命令行工具，用使用者自己已登录的会话检索，只读。
+  站内搜索不可用时改读几个公开账号的最近帖子再在本地过滤，并如实标明“这不是全站搜索”。
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from .urls import parse_x_url
 VERIFY_FIELDS = ["url", "canonical_url", "post_id", "status", "http_status", "author", "published_at",
                  "completeness", "note", "checked_at"]
 SEARCH_FIELDS = ["query", "url", "post_id", "status", "author", "published_at", "matched", "matched_terms",
-                 "excerpt", "completeness", "source", "checked_at"]
+                 "excerpt", "completeness", "source", "checked_at", "likes", "views"]   # 后两列只有本机会话后端会填
 
 
 class CostLimitError(Exception):
@@ -199,3 +201,138 @@ def search_api(http: Http, token: str, queries: list[str], *, max_results: int, 
                          "excerpt": _excerpt(post["text"]), "completeness": "partial", "source": "x_api_recent",
                          "checked_at": now_iso()})
     return rows
+
+
+# ---------------------------------------------------------------- 本机会话后端
+
+class NoSearchPath(NetworkError):
+    """站内搜索不可用，又没有可用的后备（退出码 3）。"""
+
+
+@dataclass
+class CliGather:
+    """本机会话后端取回的东西和经过（x search 和 x collect 共用）。中途出错时，已经取回的还在里面。"""
+    items: list = field(default_factory=list)              # Item，按取回顺序，没有去重
+    tools: list[str] = field(default_factory=list)         # 实际取回过内容的工具
+    unsupported: list[str] = field(default_factory=list)   # 站内搜索不可用的工具
+    fallback_accounts: int = 0                             # 走后备时读了几个账号的时间线；0 表示没有走后备
+    fallback_ids: set[str] = field(default_factory=set)    # 后备取回的帖子编号
+    failures: list[str] = field(default_factory=list)      # 失败的检索词或账号（其余的照常进行）
+    ok_calls: int = 0
+
+    @property
+    def mode(self) -> str:
+        return "timeline_fallback" if self.fallback_accounts else "search"
+
+
+def remote_queries_for(cfg: Mapping, timeframe: str) -> list[str]:
+    """发给 X 的检索词：x.cli.remote_queries 里有这个周期的就用它，否则用 x.keywords。"""
+    remote = ((cfg.get("x") or {}).get("cli") or {}).get("remote_queries") or {}
+    table = (cfg.get("x") or {}).get("keywords") or {}
+    if timeframe != "all" and timeframe not in table:
+        raise ValueError(f"不认识的周期 {timeframe!r}，可用：{', '.join(sorted(table))}、all")
+    out: list[str] = []
+    for tf in (sorted(table, key=lambda k: (len(k), k)) if timeframe == "all" else [timeframe]):
+        out += list(remote.get(tf) or table[tf])
+    return list(dict.fromkeys(out))
+
+
+def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: list[str], fallback_limit: int,
+               accounts: list[str] | tuple[str, ...] = (), account_limit: int = 10, into: CliGather,
+               notify: Callable[[str], None] | None = None) -> CliGather:
+    """逐个检索词搜索 → （搜索不可用时）换工具 → 再不行读后备账号的时间线 → 读 accounts 里的账号。
+
+    限流、超时、未登录会直接抛出（调用方先把 into 里已经取回的写盘）；单个检索词的其他错误记进 failures，继续下一个。
+    """
+    from .cli_backend import BackendError, SearchUnsupported
+    say = notify or (lambda _msg: None)
+    order = backend.order()
+    tools = list(order)
+    pending = list(queries)
+
+    def keep(tool: str, got: list) -> None:
+        into.ok_calls += 1
+        into.items += got
+        if tool not in into.tools:
+            into.tools.append(tool)
+
+    while pending and tools:
+        tool = tools[0]
+        for idx, q in enumerate(pending):
+            try:
+                got = backend.search(tool, q, limit)
+            except SearchUnsupported:                      # 这个工具的搜索本身不可用：剩下的词不再用它搜
+                into.unsupported.append(tool)
+                tools.pop(0)
+                pending = pending[idx:]
+                break
+            except BackendError as exc:
+                into.failures.append(f"检索词 {q!r}：{exc}")
+                continue
+            keep(tool, got)
+        else:
+            pending = []
+    if pending:                                            # 装着的工具都搜不了
+        names = "、".join(into.unsupported)
+        if not fallback_accounts:
+            raise NoSearchPath(f"站内搜索不可用（{names} 返回 404），也没有配置后备账号。两种办法："
+                               "在自己的配置里写 [x.cli] fallback_accounts = [\"公开账号\"]；"
+                               "或改用链接清单：pm-info x search --links 链接清单.txt")
+        say(f"站内搜索不可用（{names} 返回 404）。已改为读取 {len(fallback_accounts)} 个账号的最近帖子"
+            "并在本地按关键词过滤：这不是全站搜索")
+        tool = order[0]
+        for account in fallback_accounts:
+            try:
+                got = backend.timeline(tool, account, fallback_limit)
+            except BackendError as exc:
+                into.failures.append(f"账号 {account}：{exc}")
+                continue
+            keep(tool, got)
+            into.fallback_accounts += 1
+            into.fallback_ids |= {i.doc.doc_id for i in got}
+        if not into.fallback_accounts:
+            raise NoSearchPath(f"站内搜索不可用（{names} 返回 404），后备账号也都没读到：{into.failures[-1]}")
+    for account in accounts:
+        try:
+            got = backend.timeline(order[0], account, account_limit)
+        except BackendError as exc:
+            into.failures.append(f"账号 {account}：{exc}")
+            continue
+        keep(order[0], got)
+    return into
+
+
+def unique_items(items: list, best_score: bool = False) -> list:
+    """按帖子编号去重。默认留先取回的；best_score 时留互动分高的（位置按第一次出现）。"""
+    by_id: dict[str, object] = {}
+    for item in items:
+        prev = by_id.get(item.doc.doc_id)
+        if prev is None or (best_score and item.score() > prev.score()):      # type: ignore[attr-defined]
+            by_id[item.doc.doc_id] = item
+    return list(by_id.values())
+
+
+def cli_rows(items: list, queries: list[str], variants: Mapping[str, str] | None = None) -> tuple[list[dict], list]:
+    """本机会话后端的结果表：每条帖子逐个关键词判断，命中一个写一行；一个都不命中写一行（matched=no）。
+    规则与链接清单路径相同。返回（结果行，命中的帖子）。互动数只写在这里，不进 Document。"""
+    rows: list[dict] = []
+    matched: list = []
+    for item in unique_items(items):
+        doc = item.doc
+        text = doc.plain_text()
+        base = {"url": doc.url or "", "post_id": doc.doc_id, "status": doc.status, "author": doc.author_handle or "",
+                "published_at": doc.published_at or "", "excerpt": _excerpt(text), "completeness": doc.completeness,
+                "source": item.source, "checked_at": now_iso(),
+                "likes": "" if item.metrics.get("likes") is None else item.metrics["likes"],
+                "views": "" if item.metrics.get("views") is None else item.metrics["views"]}
+        hit = False
+        for q in queries:
+            ok, hits = match_query(q, text, variants)
+            if ok:
+                hit = True
+                rows.append({"query": q, "matched": "yes", "matched_terms": " ".join(hits), **base})
+        if hit:
+            matched.append(item)
+        else:
+            rows.append({"query": "", "matched": "no", "matched_terms": "", **base})
+    return rows, matched
