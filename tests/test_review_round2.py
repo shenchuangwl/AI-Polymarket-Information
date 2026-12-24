@@ -1100,8 +1100,9 @@ def test_readme_states_what_has_not_been_verified():
     assert "/@0x<地址>-<数字>" in wallets_part and "没有经过接口核对" in wallets_part      # 用户名长得像地址的直接当成钱包
 
 
-def test_changelog_lists_this_round_under_unreleased():
+def test_changelog_records_this_round_after_1_0_0():
+    """写在“未发布”还是已经切成某个版本都算：发版时“未发布”一节会变成版本号，测试不能因此失败。"""
     text = (TC.ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    unreleased = text.split("## [未发布]")[1].split("\n## [")[0]
+    since_1_0_0 = text.split("\n## [1.0.0]")[0]
     for phrase in ("accounts_only", "negative_cache_days", "退出码非 0", "先脱敏再截短", "article_link_only"):
-        assert phrase in unreleased, phrase
+        assert phrase in since_1_0_0, phrase
