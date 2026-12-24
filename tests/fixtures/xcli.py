@@ -148,3 +148,17 @@ class FakeTools:
 
 def timeout_error() -> subprocess.TimeoutExpired:
     return subprocess.TimeoutExpired(cmd="tool", timeout=120)
+
+
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def stamp(when) -> str:
+    """datetime → 工具用的时间写法（Tue Dec 22 10:28:02 +0000 2026）。不依赖系统语言设置。"""
+    return f"{_DAYS[when.weekday()]} {_MONTHS[when.month - 1]} {when.day:02d} {when:%H:%M:%S} +0000 {when.year}"
+
+
+def hours_ago(hours: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    return stamp(datetime.now(timezone.utc) - timedelta(hours=hours))

@@ -504,6 +504,79 @@ def _x_search_cli(ctx: Context, queries: list[str], timeframe: str, variants: di
     return EXIT_OK
 
 
+def cmd_x_collect(ctx: Context) -> int:
+    """定时采集并整理成要点清单（流程迁移自 x-hotspots-daily）。只经本机会话后端，所以执行它就是选择了这条途径。"""
+    import time
+    from datetime import datetime, timezone
+
+    from .x import cli_backend as cb
+    from .x import collect as xc
+    from .x import search as xs
+    a, cfg = ctx.args, ctx.cfg
+    timeframe = a.timeframe or config_mod.get(cfg, "x.default_timeframe", "all")
+    st = xc.settings(cfg, timeframe, a.query, a.account)
+    mode = _save_mode(ctx)
+    xcli = config_mod.get(cfg, "x.cli", {}) or {}
+    fallback = [cb.clean_handle(u) for u in xcli.get("fallback_accounts") or []]
+    backend = ctx.x_backend()
+    order = backend.order()
+    planned = len(st.queries) + len(st.accounts)
+    backend.plan(planned + len(order) - 1 + len(fallback))          # 最坏情况：每个工具各试一次，再读后备账号
+    say("检索词：" + "；".join(st.queries) + (f"；另读 {len(st.accounts)} 个账号的最近帖子" if st.accounts else ""))
+    say(SOURCE_LINE.format(tool=order[0]) + f"。将发起 {planned} 次调用，相邻两次间隔 {backend.gap:g} 秒")
+    started, t0 = datetime.now(timezone.utc), time.monotonic()
+    day = ctx.out / "x" / "collect" / started.strftime("%Y-%m-%d")
+    got = xs.CliGather()
+
+    def finish(aborted: str = "") -> tuple[dict, str]:
+        now = datetime.now(timezone.utc)
+        entries, counts, selected = xc.build_digest(got.items, st, now, got.fallback_ids,
+                                                    config_mod.get(cfg, "x.term_variants", {}))
+        meta = {"date": started.strftime("%Y-%m-%d"), "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timeframe": timeframe, "hours_window": st.hours_window, "mode": got.mode, "tools": got.tools}
+        write_atomic(day / "digest.json", json.dumps({**meta, "items": entries}, ensure_ascii=False, indent=1))
+        write_atomic(day / "digest.md", xc.digest_markdown(entries, meta))
+        saved = _store_items(ctx, {"matched": selected, "all": xs.unique_items(got.items, best_score=True),
+                                   "none": []}[mode], mode)
+        by_cat: dict[str, int] = {}
+        for e in entries:
+            by_cat[e["category"]] = by_cat.get(e["category"], 0) + 1
+        summary = {**meta, "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "duration_seconds": round(time.monotonic() - t0, 1), "queries": st.queries,
+                   "accounts": len(st.accounts), "fallback_used": bool(got.fallback_accounts),
+                   "fallback_accounts_read": got.fallback_accounts, "search_unsupported": got.unsupported,
+                   "calls": backend.calls, "counts": {**counts, **backend.stats}, "by_category": by_cat,
+                   "failures": len(got.failures), "aborted": aborted, "save": mode}
+        write_atomic(day / "collect_summary.json", json.dumps(summary, ensure_ascii=False, indent=1))
+        return summary, saved
+
+    try:
+        xs.gather_cli(backend, st.queries, st.search_limit, fallback_accounts=fallback,
+                      fallback_limit=int(xcli.get("fallback_limit", 20)), accounts=st.accounts,
+                      account_limit=st.account_posts_limit, into=got, notify=say)
+    except (NetworkError, cb.BackendSetupError) as exc:   # 限流、超时、未登录：已取回的先整理并写下来，再报错
+        if got.items:
+            summary, _ = finish(aborted=str(exc).splitlines()[0][:200])
+            say(f"出错前已取回 {summary['counts']['fetched']} 条，已整理并写入：{day}", err=True)
+        raise
+    summary, saved = finish()
+    c = summary["counts"]
+    say(f"取回 {c['fetched']} 条，去重后 {c['unique']} 条；最近 {st.hours_window} 小时内的候选 {c['candidates']} 条"
+        f"（时间窗以外 {c['outside_window']}，时间不明 {c['no_time']}，噪声 {c['noise']}"
+        + (f"，后备帖子里没命中检索词的 {c['fallback_not_matched']}" if got.fallback_accounts else "") + "）")
+    say(f"入选 {c['selected']} 条" + ("：时间窗内没有符合条件的帖子" if not c["selected"] else
+                                   "：" + "，".join(f"{k} {v}" for k, v in summary["by_category"].items())))
+    say(saved)
+    say(f"要点清单：{day / 'digest.md'}（digest.json、collect_summary.json 在同一目录；同一天再执行会覆盖）")
+    for failure in got.failures:
+        say(f"失败：{failure}", err=True)
+    if got.failures and got.ok_calls == 0:
+        raise NetworkError(f"{len(got.failures)} 次调用全部失败：{got.failures[0]}")
+    if got.failures:
+        raise CheckFailed(f"有 {len(got.failures)} 次调用失败，其余结果已整理")
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------- import / evidence / routes / wallets
 
 def cmd_import_md(ctx: Context) -> int:
@@ -760,6 +833,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-results", type=int, help="每个关键词最多取回多少条（官方 API 10–100；cli 1–100）")
     p.add_argument("--out", help="结果表路径（CSV）")
     p.set_defaults(func=cmd_x_search)
+    p = x.add_parser("collect", help="采集并整理成要点清单（经本机已安装的第三方工具，用你已登录的 X 会话，只读）")
+    p.add_argument("--timeframe", choices=["5m", "15m", "all"], help=tf_help + "；配置里没写检索词时用这个周期的关键词")
+    p.add_argument("--query", action="append", help="发给 X 的检索词，可重复；不写就用配置 [x.collect] queries")
+    p.add_argument("--account", action="append", help="另外读最近帖子的公开账号，可重复；不写就用配置 [x.collect] accounts")
+    p.add_argument("--save", choices=list(SAVE_MODES), help="帖子存不存进本地资料库，默认 matched（只存入选清单的）")
+    p.set_defaults(func=cmd_x_collect)
 
     imp = sub.add_parser("import", help="导入本地资料").add_subparsers(dest="imp_cmd", required=True, metavar="子命令")
     p = imp.add_parser("md", help="导入本地 Markdown")
