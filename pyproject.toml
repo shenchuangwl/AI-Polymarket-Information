@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-polymarket-information"
-version = "0.0.0"
+version = "1.0.0"
 description = "收集、整理、评估 Polymarket 策略信息的命令行工具，只读，不交易。"
 readme = "README.md"
 license = "MIT"
