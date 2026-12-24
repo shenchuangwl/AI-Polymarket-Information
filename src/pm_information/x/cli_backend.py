@@ -150,9 +150,15 @@ def default_which(name: str) -> str | None:
 
 # ---------------------------------------------------------------- 参数校验与命令表
 
+def _has_control(text: str) -> bool:
+    """有没有控制字符（Unicode 类别 Cc：换行、制表符、ESC、NUL……）或行、段分隔符（U+2028、U+2029）。
+    在去掉两头空白之前查：strip() 会把其中一些当成空白悄悄去掉。"""
+    return any(unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029" for ch in text)
+
+
 def clean_handle(user: object) -> str:
     name = str(user or "").strip().lstrip("@")
-    if not _HANDLE.fullmatch(name):
+    if _has_control(str(user or "")) or not _HANDLE.fullmatch(name):
         raise InvalidArgument(f"账号名不合规：{redact(str(user))[:40]!r}（只能是 1–15 位字母、数字或下划线）")
     return name
 
@@ -166,12 +172,12 @@ def clean_post_id(post_id: object) -> str:
 
 def clean_query(query: object) -> str:
     q = str(query or "").strip()
+    if _has_control(str(query or "")):                     # 先查这个：下面的报错会引用检索词，控制字符不能进终端
+        raise InvalidArgument("检索词里不能有控制字符（换行、制表符、ESC、NUL 等）和 Unicode 的行、段分隔符")
     if not q:
         raise InvalidArgument("检索词是空的")
     if q.startswith("-"):
         raise InvalidArgument(f"检索词不能以 - 开头（会被工具当成选项）：{redact(q)[:40]!r}")
-    if any(unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029" for ch in q):
-        raise InvalidArgument("检索词里不能有控制字符（换行、制表符、ESC、NUL 等）和 Unicode 的行、段分隔符")
     if len(q) > 500:
         raise InvalidArgument(f"检索词太长（{len(q)} 个字符，最多 500）")
     return q

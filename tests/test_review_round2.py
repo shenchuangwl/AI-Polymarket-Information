@@ -411,7 +411,7 @@ def test_bad_backend_numbers_in_a_config_file_are_exit_2_and_start_nothing(tmp_p
 # ---------------------------------------------------------------- 15 检索词和账号名里的控制字符
 
 @pytest.mark.parametrize("query", ["a\x1b[31mb", "tab\there", "a\x0bb", "a\u2028b", "a\u2029b", "del\x7f", "a\x85b",
-                                   "bell\x07", "nul\x00"])
+                                   "bell\x07", "nul\x00", "trailing newline\n", "\u2028leading separator"])
 def test_control_characters_in_queries_are_rejected(query):
     with pytest.raises(cb.InvalidArgument):
         cb.clean_query(query)
@@ -424,11 +424,12 @@ def test_plain_queries_with_operators_and_other_scripts_still_pass():
         assert cb.clean_query(query) == query.strip()
 
 
-@pytest.mark.parametrize("user", ["a\tb", "ab\x1b", "ab\u2028c", "\x00ab", "a\x7f"])
+@pytest.mark.parametrize("user", ["a\tb", "ab\x1b", "ab\u2028c", "\x00ab", "a\x7f",        # 这一行本来就过不去（钉住）
+                                  "name\n", "name\u2028", "\tname", "name\x1f"])             # 两头的以前会被悄悄去掉
 def test_control_characters_in_account_names_are_rejected(user):
-    """钉住已有行为：账号名只能是字母、数字和下划线，控制字符本来就过不去。"""
     with pytest.raises(cb.InvalidArgument):
         cb.clean_handle(user)
+    assert cb.clean_handle("  @Some_User ") == "Some_User"                       # 普通空格照旧去掉
 
 
 # ---------------------------------------------------------------- 16 子进程的环境
@@ -1085,3 +1086,22 @@ def test_a_stored_post_keeps_its_evidence_when_another_stored_post_quotes_it():
 def test_a_quoted_post_that_is_not_stored_on_its_own_still_gets_evidence():
     quoting = stored(PIDS[2], "look at this", child=stored(PIDS[3], "only known as a quote"))
     assert [i["id"] for i in evidence.build([quoting])] == [f"E-{PIDS[2]}-001", f"E-{PIDS[3]}-001"]
+
+
+# ================================================================ 说明文档：没有验证过的四处如实写明
+
+def test_readme_states_what_has_not_been_verified():
+    readme = (TC.ROOT / "README.md").read_text(encoding="utf-8")
+    limits = readme.split("**已知限制")[1].split("####")[0]
+    assert "分不出“没有结果”和“没登录”" in limits and "pm-info doctor" in limits          # opencli 未登录时输出什么没有样本
+    assert "引用帖" in limits and "没有验证" in limits and "twitter-cli" in limits         # twitter-cli 的引用帖和长帖
+    assert "受保护" in limits and "x verify-links" in limits                              # 登录会话可能读到非公开内容
+    wallets_part = readme.split("### 8. 策略路线归类与钱包清单")[1].split("### 9.")[0]
+    assert "/@0x<地址>-<数字>" in wallets_part and "没有经过接口核对" in wallets_part      # 用户名长得像地址的直接当成钱包
+
+
+def test_changelog_lists_this_round_under_unreleased():
+    text = (TC.ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = text.split("## [未发布]")[1].split("\n## [")[0]
+    for phrase in ("accounts_only", "negative_cache_days", "退出码非 0", "先脱敏再截短", "article_link_only"):
+        assert phrase in unreleased, phrase
