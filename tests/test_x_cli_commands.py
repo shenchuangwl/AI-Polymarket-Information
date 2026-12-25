@@ -460,7 +460,8 @@ def test_verification_step_drives_the_real_command_and_reports_counts_only(tmp_p
     ok, detail = mod.cli_search_step(tmp_path / "d", "auto", run=runner_for(X.FakeTools(installed=())))
     assert ok is None and detail["exit_code"] == 2                                                        # 没装：跳过
     monkeypatch.delenv("TWITTER_AUTH_TOKEN")
-    ok, detail = mod.cli_search_step(tmp_path / "e", "twitter-cli", run=runner_for(X.FakeTools(installed=("twitter",))))
+    tools = X.FakeTools(installed=("twitter",))
+    ok, detail = mod.cli_search_step(tmp_path / "e", "twitter-cli", run=runner_for(tools), which=tools.which)
     assert ok is None and "登录" in detail["reason"]                                                      # 没登录：跳过
 
 

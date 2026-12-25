@@ -15,8 +15,8 @@
                       至少一条 ok、没有 error，not_found 加 unavailable 不超过命中数的一半。摘要里写明方式
                       （search 或 timeline_fallback）和各状态的数量（link_statuses）。站内搜索不可用、改读了账号时间线
                       （timeline_fallback）的，上面几条都满足也只记 degraded，不记 passed。
-                      本机确实没有可用的工具（没装，或装着的都没登录；指定了工具就只看那一个）才记 skipped；
-                      站内搜索不可用时不会记 skipped
+                      本机确实没有可用的工具（没装，或装着的都没登录）才记 skipped；站内搜索不可用时不会记 skipped，
+                      指定的工具没装或没登录、本机却还装着另一个时也不会：记 failed，不擅自换过去试
   3 x-batch           把清单里的帖子保存到本地资料库
   4 html-notion       用 HTML 适配器解析自带的样例网页，--dry-run 生成 Notion 请求并通过限制检查
   5 evidence          生成证据包，引用检查能通过，也能发现写错的数字
@@ -36,6 +36,7 @@ import argparse
 import csv
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -43,7 +44,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 QUERIES = ["polymarket crypto 5min", "polymarket btc 5min"]
-X_TOOLS = ("opencli", "twitter-cli")
+X_TOOLS = {"opencli": "opencli", "twitter-cli": "twitter"}      # 本机的 X 工具 → 可执行文件
 SAMPLE_URL = "https://x.com/sample_user/status/1900000000000000001"
 SAMPLE_PAGE = ROOT / "tests" / "fixtures" / "sample_article.mhtml"
 REPORTS = ["F-01_project_scores.csv", "F-02_tech_stack.md", "G-01_match_scores.csv", "G-02_rule_results.csv",
@@ -61,7 +62,19 @@ def rows(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
-def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | str | None, dict]:
+def x_cli_search(out: Path, tool: str, run) -> tuple[int, str, bool]:
+    """用指定的工具（或 auto）检索两个关键词，结果写进 x/search_results_cli.csv。返回（退出码，输出，是不是没有用上工具）。
+    没有用上：没装，或者没登录。站内搜索不可用、检索到一半才报没登录的，工具已经回答过，不算。"""
+    conf, cli_csv = out / "x_backend.toml", out / "x" / "search_results_cli.csv"
+    conf.write_text(f'[x.cli]\nbackend = "{tool}"\n', encoding="utf-8")
+    code, text = run(out, "--config", str(conf), "x", "search", *sum((["--query", q] for q in QUERIES), []),
+                     "--source", "cli", "--out", str(cli_csv))
+    answered = "站内搜索不可用" in text or cli_csv.is_file()
+    return code, text, (code == 2 and not answered
+                        and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")))
+
+
+def cli_search_step(out: Path, backend: str, run=run, which=shutil.which) -> tuple[bool | str | None, dict]:
     """可选步骤：经本机会话后端检索两个关键词，再用官方嵌入接口逐条核对命中的链接。返回（结果，摘要）。
     结果是 True（通过）、False（未通过）、"degraded" 或 None（没有启用，或者本机没有可用的工具：记为跳过）。
 
@@ -70,28 +83,27 @@ def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | str | None
     不能占多数）。各状态的数量写在摘要的 link_statuses 里。
 
     站内搜索不可用、改读了账号时间线时，方式写 timeline_fallback，别的都满足也只算 "degraded"：接口异常不能判定为通过。
-    也不能记为跳过：跳过只留给“本机确实没有可用的工具”，即一个都没装，或者装着的都没登录（指定了工具就只看那一个）。
+    也不能记为跳过：跳过只留给“本机确实没有可用的工具”，即一个都没装，或者装着的都没登录。指定的工具没装或没登录、
+    本机却还装着另一个时，是未通过：另一个能不能用不清楚，也不能擅自去用它的登录会话。
     摘要只有计数、工具名和方式，不含帖子正文、账号名和路径。"""
     if backend == "off":
         return None, {"reason": "没有用 --x-backend 启用"}
     out.mkdir(parents=True, exist_ok=True)
-    conf = out / "x_backend.toml"
-    conf.write_text(f'[x.cli]\nbackend = "{backend}"\n', encoding="utf-8")
     cli_csv, verify_csv = out / "x" / "search_results_cli.csv", out / "x" / "verify_links_cli.csv"
     for old in (cli_csv, verify_csv, out / "x" / "search_links.txt"):      # 上一次留下的结果不能当成这一次的
         old.unlink(missing_ok=True)
-    code, text = run(out, "--config", str(conf), "x", "search", *sum((["--query", q] for q in QUERIES), []),
-                     "--source", "cli", "--out", str(cli_csv))
-    answered = "站内搜索不可用" in text or cli_csv.is_file()               # 工具已经用上了：后来才出的错，不是“没有可用的工具”
-    if code == 2 and not answered and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")):
-        # auto 只用排在最前面的工具。它没登录时，另一个可能好好的：单独试一下，都不行才是跳过
-        first = next((t for t in X_TOOLS if f"本机 {t}（" in text), "") if backend == "auto" else ""
-        usable = [t for t in X_TOOLS if first and t != first and cli_search_step(out, t, run)[0] is not None]
-        if usable:
-            return False, {"reason": f"首选的 {first} 没有登录，没有检索；本机的 {'、'.join(usable)} 可以用", "exit_code": code,
-                           "backend": backend}
-        return None, {"reason": "本机没有可用的工具：没有安装，或装着的都没有登录" if backend == "auto" else
-                      f"指定的 {backend} 没有安装，或者没有登录", "exit_code": code, "backend": backend}
+    code, text, unused = x_cli_search(out, backend, run)
+    if unused:                                             # 是跳过还是未通过，要看本机的另一个工具
+        if backend == "auto":                              # 只用了排在最前面的那个。它没登录时，另一个可能好好的：单独试一下
+            first, why = next((t for t in X_TOOLS if f"本机 {t}（" in text), ""), "没有登录"
+            others = [t for t in X_TOOLS if first and t != first and not x_cli_search(out, t, run)[2]]
+        else:                                              # 点名用一个，就不去用另一个的登录会话：只看装没装
+            first, why = backend, "没有登录" if which(X_TOOLS[backend]) else "没有安装"
+            others = [t for t, exe in X_TOOLS.items() if t != backend and which(exe)]
+        detail = {"exit_code": code, "backend": backend}
+        if others:
+            return False, {"reason": f"{first} {why}，没有检索；本机还有 {'、'.join(others)}，不能当成没有可用的工具跳过", **detail}
+        return None, {"reason": "本机没有可用的工具：没有安装，或装着的都没有登录", **detail}
     found = rows(cli_csv) if cli_csv.is_file() else []
     sources = sorted({r["source"] for r in found})
     timeline = "不是全站搜索" in text or any(src.rsplit(":", 1)[-1] in ("tweets", "user-posts") for src in sources)

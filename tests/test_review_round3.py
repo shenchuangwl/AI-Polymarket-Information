@@ -1308,7 +1308,7 @@ def run_verify_script(tmp_path, capsys, monkeypatch, tools, backend: str, world=
     script = R2.verify_script()
     osv = json.dumps({"ts-big-number": ["MAL-2026-1"], "npm-doc-builder": ["MAL-2026-2"]})
     monkeypatch.setattr(script, "run", in_process(tools, capsys, world))
-    monkeypatch.setattr(script.cli_search_step, "__defaults__", (script.run,))
+    monkeypatch.setattr(script.cli_search_step, "__defaults__", (script.run, tools.which))
     monkeypatch.setattr(script, "subprocess", types.SimpleNamespace(
         run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=osv)))      # 查 OSV 的那一步不联网
     monkeypatch.setattr(sys, "argv", ["verify_newstd.py", "--out-dir", str(tmp_path), "--skip-github", "--x-backend", backend])
@@ -1380,7 +1380,8 @@ def test_a_broken_site_search_with_nothing_useful_in_the_timelines_is_failed(tmp
 ])
 def test_exit_2_is_not_a_skip_once_the_tool_has_answered(tmp_path, capsys, tools, what):
     """退出码 2、文字里也有“没有登录”，但工具明明用过了：不是“本机没有可用的工具”。"""
-    ok, detail = R2.verify_script().cli_search_step(tmp_path, "opencli", run=in_process(tools(), capsys))
+    used = tools()                                         # 只装了这一个：真要是“没有可用的工具”，就会记成跳过
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "opencli", run=in_process(used, capsys), which=used.which)
     assert detail["exit_code"] == 2 and ok is False, what
 
 
@@ -1389,18 +1390,41 @@ def test_only_a_machine_without_any_usable_tool_is_skipped(tmp_path, capsys, mon
     def tools(second):
         return X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", X.oc_not_logged_in()) \
             .on("twitter", "search", second)
-    step = R2.verify_script().cli_search_step
+    script = R2.verify_script()
+    assert script.X_TOOLS == {tool: cb.TOOLS[tool] for tool in cb.BACKENDS}
+    step = script.cli_search_step
     R2.with_cookies(monkeypatch)
     ok, detail = step(tmp_path / "a", "auto", run=in_process(tools(X.tw_ok([X.tw_post(PID, HIT)])), capsys))
-    assert ok is False and detail["exit_code"] == 2 and "opencli" in detail["reason"] and "twitter-cli" in detail["reason"]
+    assert ok is False and detail["exit_code"] == 2 and "opencli 没有登录" in detail["reason"] and "本机还有 twitter-cli" in detail["reason"]
     ok, detail = step(tmp_path / "b", "auto", run=in_process(tools(NOT_LOGGED_IN), capsys))
     assert ok is None and "登录" in detail["reason"]        # 两个都没登录：确实没有可用的，才是跳过
     ok, detail = step(tmp_path / "c", "auto", run=in_process(X.FakeTools(installed=()), capsys))
     assert ok is None and detail["exit_code"] == 2
-    chosen = tools(X.tw_ok([X.tw_post(PID, HIT)]))
-    ok, detail = step(tmp_path / "d", "opencli", run=in_process(chosen, capsys))
-    assert ok is None and "指定的 opencli" in detail["reason"]      # 点名用哪个就只看哪个：不会擅自去用另一个，也不说成“本机没有”
-    assert ("twitter", "search") not in chosen.subs()
+
+
+@pytest.mark.parametrize("backend,installed,reason", [
+    ("opencli", ("opencli",), ""), ("twitter-cli", ("twitter",), ""), ("twitter-cli", (), ""),                  # 空的：跳过
+    ("opencli", ("opencli", "twitter"), "opencli 没有登录"), ("twitter-cli", ("opencli", "twitter"), "twitter-cli 没有登录"),
+    ("twitter-cli", ("opencli",), "twitter-cli 没有安装"), ("opencli", ("twitter",), "opencli 没有安装"),
+])
+def test_a_named_tool_that_cannot_be_used_is_a_skip_only_when_no_other_is_installed(tmp_path, capsys, backend, installed, reason):
+    """点名用哪个就只用哪个：不会为了弄清另一个能不能用，擅自去用它的登录会话。但本机还装着另一个，就不能说“没有可用的工具”而跳过。"""
+    tools = X.FakeTools(installed=installed).on("opencli", "search", X.oc_not_logged_in())
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, backend, run=in_process(tools, capsys), which=tools.which)
+    assert ok is (False if reason else None) and detail["exit_code"] == 2 and detail["backend"] == backend, detail
+    other = "twitter-cli" if backend == "opencli" else "opencli"
+    if reason:
+        assert reason in detail["reason"] and f"本机还有 {other}" in detail["reason"]
+    else:
+        assert "本机没有可用的工具" in detail["reason"] and other not in detail["reason"]
+    assert {exe for exe, _ in tools.subs()} <= {"opencli" if backend == "opencli" else "twitter"}
+
+
+def test_naming_a_logged_out_tool_does_not_end_as_passed(tmp_path, capsys):
+    """整个脚本：以前是 passed_with_skips、退出码 0。"""
+    with pytest.MonkeyPatch.context() as mp:
+        code, summary, steps = run_verify_script(tmp_path, capsys, mp, X.FakeTools(installed=("opencli", "twitter")), "twitter-cli")
+    assert (steps["x-cli-search"], summary["result"], code) == ("failed", "failed", 1), summary
 
 
 def test_script_and_readme_say_when_the_step_is_skipped():
