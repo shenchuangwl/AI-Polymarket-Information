@@ -2,19 +2,27 @@
 
 同一编号只存一份：内容没变不重写；新内容不如已有的完整（例如已有 full，又来一份 partial）时保留已有的。
 完整度相同时再看适配器：保存的网页和官方 API（结构最全）> 本机会话后端（纯文字）> 嵌入接口（可能被截断）。
+几条命令可以同时往同一个输出目录里存：改清单时用文件锁轮流来（见 write_lock）。
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
 from .model import Document, now_iso
 from .render import to_markdown
+
+try:
+    import fcntl
+except ImportError:                                        # Windows 上没有
+    fcntl = None
 
 _RANK = {"full": 2, "partial": 1}
 _ADAPTER_RANK = {"oembed": 1, "cli": 2}                    # 其余（html、api、markdown……）都是 3
@@ -40,12 +48,41 @@ files_written = 0                                          # 这个进程写成�
 
 
 def write_atomic(path: Path, text: str) -> None:
+    """先写临时文件，再一次换上去：别人读到的总是完整的一份。临时文件名带进程号，同时执行的命令不会互相拿走。"""
     global files_written
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:                                  # 写不下、被中断：下次的进程号不同，不会再盖住它，当场删掉
+        tmp.unlink(missing_ok=True)
+        raise
     files_written += 1
+
+
+LOCK_NAME = ".lock"
+_NO_LOCKS_HERE = frozenset({errno.ENOLCK, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP})      # 有的网络盘不支持文件锁
+
+
+@contextmanager
+def write_lock(folder: Path) -> Iterator[None]:
+    """改 folder 里几条命令共用的文件（读出来、改一条、整份写回）时用：同时执行的命令轮流来，谁的改动都不会被盖掉。
+
+    只包住读写本地文件的那一小步，不能在里面联网，也不能再套一层（同一个进程里也会等自己）。
+    锁跟着打开的文件走，进程结束、出错、被 kill -9 时系统都会放开；锁文件是空的，留着不删：删了，正在等的和后来的就各锁各的。
+    没有 fcntl 的系统、不支持文件锁的磁盘上不加锁，照常执行。"""
+    if fcntl is None:
+        yield
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / LOCK_NAME, "ab") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        except OSError as exc:
+            if exc.errno not in _NO_LOCKS_HERE:
+                raise
+        yield
 
 
 class Store:
@@ -65,6 +102,10 @@ class Store:
 
     # ---- 读写 ----
     def save(self, doc: Document) -> SaveResult:
+        with write_lock(self.root):                        # 从读清单到写回清单都在锁里：和已有的那份比较时，它不会正在被别的命令改
+            return self._save(doc)
+
+    def _save(self, doc: Document) -> SaveResult:
         manifest = self.manifest()
         key = _safe_id(doc.doc_id)
         prev = manifest.get(key)

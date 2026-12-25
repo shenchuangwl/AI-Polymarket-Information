@@ -219,7 +219,7 @@ https://x.com/sample_user/status/1900000000000000101
 - twitter-cli 需要 `TWITTER_AUTH_TOKEN` 和 `TWITTER_CT0`。先看环境变量（含 `.env`），两个都有就用；否则读 `~/.agent-reach/config.yaml` 里 `twitter_auth_token`、`twitter_ct0` 两行，别的内容不读。设了 `PM_INFO_NO_AGENT_REACH=1` 或 `PM_INFO_NO_DOTENV=1` 时不读这个文件。
 - 这两个值只放进 twitter-cli 子进程的环境变量：不进命令行，不写文件，不写日志。启动第三方工具时，子进程的环境里去掉了本项目的其他令牌（`X_BEARER_TOKEN`、`NOTION_TOKEN`、`NOTION_PARENT_ID`、`GITHUB_TOKEN`、`GH_TOKEN`），以及名字看起来像密钥的变量（不分大小写，例如 `.env` 里别的项目的密钥）：名字里带 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`PASSPHRASE`、`PASS_PHRASE`、`COOKIE`、`CREDENTIAL`、`API_KEY`、`APIKEY`、`PRIVATE_KEY`、`PRIVATEKEY`、`MNEMONIC`、`SEED`、`WEBHOOK`、`DSN`、`DATABASE_URL` 的，以 `_KEY`、`_PASS`、`_PK` 结尾的，和名字就是 `PK` 的。其余环境变量照常传给工具，它们要靠这些才能运行：`HOME`、`PATH`、代理设置，以及读浏览器登录信息和钥匙串要用的 `XAUTHORITY`、`SSH_AUTH_SOCK`、`DBUS_SESSION_BUS_ADDRESS` 等。名字不符合上面这些写法的密钥变量认不出来，仍会传过去。
 
-**保护账号的四个限制。** 相邻两次调用间隔 6 秒（`x.cli.min_interval_seconds`，不能低于 2）；一条命令最多调用 30 次（`x.cli.max_calls_per_run`），算下来会超过就拒绝执行；本程序对任何失败都不自动重试；全程串行。这两个数和 `x.cli.timeout_seconds` 写成 `nan`、`inf`、负数或低于下限时报配置错误（退出码 2），不会带着失效的间隔去执行。遇到限流（429）、登录墙、超时、连不上，或首选工具的浏览器扩展没连上、中途断开，立刻停，已经取回的先写盘，不换另一个工具（是同一个账号）。
+**保护账号的四个限制。** 相邻两次调用间隔 6 秒（`x.cli.min_interval_seconds`，不能低于 2）；一条命令最多调用 30 次（`x.cli.max_calls_per_run`），算下来会超过就拒绝执行；本程序对任何失败都不自动重试；全程串行。间隔和次数是每条命令各算各的，所以用到登录会话的命令（`x search --source cli`、`x collect`、`x save --adapter cli`）不要同时执行两条。这两个数和 `x.cli.timeout_seconds` 写成 `nan`、`inf`、负数或低于下限时报配置错误（退出码 2），不会带着失效的间隔去执行。遇到限流（429）、登录墙、超时、连不上，或首选工具的浏览器扩展没连上、中途断开，立刻停，已经取回的先写盘，不换另一个工具（是同一个账号）。
 
 “不重试”只对本程序成立：twitter-cli 自己遇到限流会隔 5 到 20 多秒再试，默认最多 3 次，所以一次被限流的调用最多会向 X 发 4 次请求；读单条帖子时，它为了凑够 20 条还可能多翻一两页（依据是 0.8.5 的源码，没有实测）。
 
@@ -329,7 +329,7 @@ pm-info x save <链接> --html <保存的网页> --to notion
 - 视频必须以视频的形式出现：有 mp4 地址用视频块；没有时用“嵌入原帖”的块，并附一句“视频，封面见原帖”。不会用封面图片代替视频。
 - 每次请求最多 100 个子块，单段富文本最多 2000 字符（按 UTF-16 编码单元计，与 Notion 的算法一致，不会把一个字符拆成两半），超出自动拆分；一个块超过 100 段富文本时拆成多个块，代码块也一样；保留粗体、斜体和链接。
 - 平均每秒不超过 3 次请求；遇到 429、529 按 `Retry-After` 等待后重试（每次最多等 60 秒，每个请求最多发 5 次）；写入时遇到 5xx 或断线，先查询页面上已有的块数，确认没写进去才重发。
-- 写入中断后重新执行会从没写的块继续；同一帖子重复执行不会产生第二个页面（本地记录在 `out/store/notion_state.json`）。
+- 写入中断后重新执行会从没写的块继续；同一帖子重复执行不会产生第二个页面（本地记录在 `out/store/notion_state.json`）；两条命令同时推送同一条内容时例外。
 - `NOTION_PARENT_ID` 可以是页面，也可以是数据库（按数据源接口写入）。请选一个没有公开分享的位置。
 
 ### 7. 导入 Markdown、证据包与整合文档检查
@@ -529,6 +529,13 @@ requirements = "my_requirements.toml"
 | `out/wallets/wallet_leads.csv` | `wallet, via, handle, profile_url, short_link, source_url, author, published_at`；`via` 是 `text`（正文里写明）、`link`（主页链接里带地址）或 `profile`（按用户名查到） |
 | `out/wallets/wallet_leads.txt`、`profile_links.csv`、`link_cache.json` | 去重后的钱包地址（每行一个）；每个个人主页的查询结果（`profile_url, handle, wallet, status, short_link, source_url`）；短链接和用户名的查询缓存（`failed` 一栏是上次没有问成的名单，`own_fault` 一栏是其中看得出是条目自己有问题的，见“使用场景 8”） |
 | `out/github/` | 候选清单、原始采集记录（`raw/`）、评估结果和报告（见上文） |
+
+几条命令可以同时执行，写同一个输出目录（例如定时采集还没做完，又手工执行 `x batch`）：`manifest.json` 和 `notion_state.json` 是加了文件锁再改的，谁的条目都不会丢。锁文件 `out/store/.lock` 是空的，不用管；进程结束或被杀掉，锁自动放开。其他文件都是整份重写，写到同一个文件时留下后写完的那一份，要都留就用 `--out` 分开写。下面几种仍然不要同时执行：
+
+- 用到登录会话的命令（`x search --source cli`、`x collect`、`x save --adapter cli`）：调用间隔是每条命令各算各的，见“使用场景 5”。
+- 两条带 `--expand-links` 或 `--resolve-profiles` 的 `wallets export`：同样的条目会各问一遍，`link_cache.json` 只留后写完的那一份。
+- 把同一条内容推送到 Notion 的两条命令：会建出两个页面。
+- 没有文件锁的地方（Windows 上没有 `fcntl`，有的网络盘不支持）的任何两条命令：那里不加锁，清单会丢条目。
 
 CSV 里来自帖子或别人主页的文字列（`author`、`excerpt`、`context`、`handle`）如果以 `=`、`+`、`-`、`@` 开头，前面会加一个单引号：表格软件会把这样的单元格当成公式执行。钱包地址、链接、编号和数字列不动。`digest.md` 的表格单元格里，`|`、`[`、`]`、`!`、`<`、`>`、反引号和反斜杠前面加了反斜杠，帖子里的 Markdown 和 HTML 不会被渲染。
 

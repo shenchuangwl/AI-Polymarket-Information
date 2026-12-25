@@ -4,6 +4,7 @@
 - 429、529：按 Retry-After 等待后重试（请求没有被处理，重试是安全的）。
 - 写入时遇到 5xx 或网络中断：先查询页面现有的子块数，确认没有写入才重试，避免重复。
 - 本地状态文件记录 帖子编号 → 页面编号 → 内容哈希 → 已写块数；同一帖子重复执行不会产生第二个页面。
+  几条命令可以同时推送不同的内容；同一条内容同时推送两次，还是会建出两个页面（联网期间不占着锁）。
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from typing import Any
 
 from ..http import Http, NetworkError
 from ..model import Document, now_iso
-from ..store import write_atomic
+from ..store import write_atomic, write_lock
 from .blocks import MAX_CHILDREN, MAX_TEXT, batches, build_requests, doc_to_blocks, page_title, validate_requests
 
 SAFE_RETRY = frozenset({429, 529})
@@ -54,8 +55,12 @@ class NotionClient:
             return json.loads(self.state_path.read_text(encoding="utf-8"))
         return {}
 
-    def _save_state(self, state: dict) -> None:
-        write_atomic(self.state_path, json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True))
+    def _remember(self, doc_id: str, entry: dict) -> None:
+        """记下这一条写到了哪里。上次读状态文件之后联过网，别的命令可能也写过：在锁里重新读一遍，只改自己的这一条。"""
+        with write_lock(self.state_path.parent):
+            state = self._state()
+            state[doc_id] = entry
+            write_atomic(self.state_path, json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True))
 
     # ---- 请求 ----
     def _read(self, path: str, params: dict | None = None) -> Any:
@@ -130,7 +135,7 @@ class NotionClient:
                                else (t.get("text") or {}).get("content", "") for t in prop.get("title") or [])
         return None
 
-    def _find_created_page(self, title: str, parent: dict, known: set[str] | None = None) -> str | None:
+    def _find_created_page(self, title: str, parent: dict) -> str | None:
         """建页请求结果不确定时，按标题查一下是否其实已经建好。
 
         搜索是模糊匹配，会返回标题相近的其他页面：只认同一个父页面下、标题完全相同、
@@ -141,7 +146,7 @@ class NotionClient:
         if data.status_code != 200:
             return None
         want = parent.get("page_id") or parent.get("data_source_id")
-        taken = {k.replace("-", "") for k in known or set()}
+        taken = {str(e.get("page_id") or "").replace("-", "") for e in self._state().values()}      # 现读：别的命令可能刚建了一页
         for page in data.json().get("results") or []:
             pid = page.get("id") or ""
             if not pid or pid.replace("-", "") in taken or page.get("archived") or page.get("in_trash"):
@@ -162,8 +167,7 @@ class NotionClient:
                                      max_children=self.max_children, max_text=self.max_text)
         if problems:
             raise NotionError("写入内容不符合 Notion 限制：" + "；".join(problems))
-        state = self._state()
-        entry = state.get(doc.doc_id)
+        entry = self._state().get(doc.doc_id)
         content_hash = doc.content_hash()
         if entry and entry.get("content_hash") != content_hash:
             return SaveOutcome("exists_changed", entry["page_id"], len(children), entry.get("written", 0),
@@ -178,29 +182,24 @@ class NotionClient:
             parent, title_prop = self.resolve_parent(parent_id)
             first = build_requests(doc, parent, title_prop, max_children=self.max_children,
                                    max_text=self.max_text)[0]
-            known = {e["page_id"] for e in state.values() if e.get("page_id")}
-            page_id, url, confirmed = self._create_page(first, parent, page_title(doc, self.max_text), known)
+            page_id, url, confirmed = self._create_page(first, parent, page_title(doc, self.max_text))
             entry = {"page_id": page_id, "url": url, "content_hash": content_hash, "total": len(children),
                      "written": 0, "done": False, "updated_at": now_iso()}
-            state[doc.doc_id] = entry
-            self._save_state(state)                         # 页面编号一拿到就记下：后面再出错，重跑也不会建第二页
+            self._remember(doc.doc_id, entry)              # 页面编号一拿到就记下：后面再出错，重跑也不会建第二页
             written = len(first["json"]["children"]) if confirmed else self.count_children(page_id)
             entry.update(written=written, updated_at=now_iso())
-            self._save_state(state)
+            self._remember(doc.doc_id, entry)
         while written < len(children):
             part = children[written:written + self.max_children]
             self._append(page_id, part, written)
             written += len(part)
             entry.update(written=written, updated_at=now_iso())
-            state[doc.doc_id] = entry
-            self._save_state(state)
+            self._remember(doc.doc_id, entry)
         entry.update(written=written, total=len(children), done=True, updated_at=now_iso())
-        state[doc.doc_id] = entry
-        self._save_state(state)
+        self._remember(doc.doc_id, entry)
         return SaveOutcome(action, page_id, len(children), written, entry.get("url"))
 
-    def _create_page(self, req: dict, parent: dict, title: str,
-                     known: set[str] | None = None) -> tuple[str, str | None, bool]:
+    def _create_page(self, req: dict, parent: dict, title: str) -> tuple[str, str | None, bool]:
         last = None
         for _ in range(self.max_unsure_retries + 1):
             resp, unsure = self._write("POST", "/pages", req["json"])
@@ -208,7 +207,7 @@ class NotionClient:
                 data = resp.json()
                 return data["id"], data.get("url"), True
             last = resp.status_code if resp is not None else None
-            found = self._find_created_page(title, parent, known)
+            found = self._find_created_page(title, parent)
             if found:
                 return found, None, False                  # 已建好但响应丢了：块数以页面实际为准
         raise NotionError("Notion 建页多次失败（服务端错误或网络中断），没有建成页面", last or 503)

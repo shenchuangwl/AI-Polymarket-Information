@@ -26,6 +26,7 @@ from typing import Iterable
 
 from .log import get_logger
 from .model import TEXT_TYPES, Document
+from .store import write_atomic
 
 log = get_logger()
 CITE = re.compile(r"\[(E-[A-Za-z0-9]+-\d{3,})\]")
@@ -77,9 +78,7 @@ def build(docs: Iterable[Document]) -> list[dict]:
 
 
 def write_jsonl(items: list[dict], path: str | Path) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items), encoding="utf-8")
+    write_atomic(Path(path), "".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items))
 
 
 def load_jsonl(path: str | Path) -> dict[str, dict]:

@@ -4,6 +4,7 @@
 opencli 的出错样例（X.oc_err）照 OpenCLI 1.8.6 源码里的真实形状现造：标准输出是空的，标准错误里是一段 YAML。
 """
 
+import errno
 import json
 import os
 import signal
@@ -11,18 +12,23 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import httpx
 import pytest
 
 import test_cli as TC
 import test_github as TG
+import test_notion as TN
 import test_review_round2 as R2
 import test_wallet_leads as TW
 from fixtures import xcli as X
-from pm_information import cli, wallets
+from pm_information import cli, evidence, wallets
+from pm_information import store as store_mod
 from pm_information.http import BadReply, NetworkError
 from pm_information.log import redact, register_secret
+from pm_information.notion.client import NotionClient
+from pm_information.store import Store, write_atomic
 from pm_information.x import cli_backend as cb
 from pm_information.x import collect as xc
 
@@ -881,15 +887,20 @@ sys.exit(cli.main(["--out-dir", str(work / "out"), *args], transport=httpx.MockT
 '''
 
 
+def start(args: list[str], folder) -> subprocess.Popen:
+    """启动一个真实的 Python 子进程：能导入源码和测试目录里的模块，不读真实的 .env 和登录信息。"""
+    paths = [str(TC.ROOT / "src"), str(TC.ROOT / "tests"), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths)),
+           "PM_INFO_NO_DOTENV": "1", "PM_INFO_NO_AGENT_REACH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.Popen([sys.executable, "-B", *args], cwd=folder, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+
 def terminate_while_busy(tmp_path, command: str) -> tuple[int, str, int]:
     """启动真实的子进程，等它卡在第三方工具或网络上，发 SIGTERM。返回（退出码，标准错误，它启动的工具进程号）。"""
     script, flag = tmp_path / "child.py", tmp_path / "busy"
     script.write_text(CHILD, encoding="utf-8")
-    paths = [str(TC.ROOT / "src"), str(TC.ROOT / "tests"), os.environ.get("PYTHONPATH", "")]
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths)),
-           "PM_INFO_NO_DOTENV": "1", "PM_INFO_NO_AGENT_REACH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    child = subprocess.Popen([sys.executable, "-B", str(script), str(tmp_path), str(flag), command], cwd=tmp_path, env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    child = start([str(script), str(tmp_path), str(flag), command], tmp_path)
     try:
         deadline = time.monotonic() + 30
         while not flag.exists() and child.poll() is None and time.monotonic() < deadline:
@@ -1851,3 +1862,214 @@ def test_github_collect_waits_as_long_as_it_is_told_before_one_more_round():
     assert len(world.log) == 10 and waits == [120] * 4 + [900] + [120] * 4
     part = README.split("- 任何途径下都不发帖")[1].split("- 不克隆、不安装")[0]
     assert "再试一轮" in part and "约 1 小时" in part
+
+
+# ================================================================ 12 几条命令同时写同一个输出目录
+
+GO_TOGETHER = '''
+import sys, time
+from pathlib import Path
+work, me = Path(sys.argv[1]), sys.argv[2]
+
+def ready():                                               # 导入完成后等一声令下，几个进程一起开始
+    (work / (me + ".ready")).touch()
+    while not (work / "go").exists():
+        time.sleep(0.002)
+'''
+BATCH = GO_TOGETHER + '''
+import httpx
+import test_cli as TC
+from pm_information import cli
+ready()
+sys.exit(cli.main(["--out-dir", str(work / "out"), "x", "batch", str(work / (me + ".txt"))],
+                  transport=httpx.MockTransport(TC.world), sleep=lambda seconds: None))
+'''
+SAME_FILE = GO_TOGETHER + '''
+from pm_information.store import write_atomic
+ready()
+for _ in range(60):
+    write_atomic(work / "results" / "same.csv", me * 50000)
+'''
+
+
+def together(tmp_path, script: str, names) -> list[tuple[int, str]]:
+    """每个名字启动一个真实的进程，都准备好了再一起开始。返回每个进程的（退出码，标准错误）。"""
+    (tmp_path / "together.py").write_text(script, encoding="utf-8")
+    running = [start([str(tmp_path / "together.py"), str(tmp_path), name], tmp_path) for name in names]
+    try:
+        deadline = time.monotonic() + 60
+        while not all((tmp_path / f"{name}.ready").exists() for name in names) and time.monotonic() < deadline \
+                and all(p.poll() is None for p in running):
+            time.sleep(0.01)
+        (tmp_path / "go").touch()
+        errors = [p.communicate(timeout=60)[1] for p in running]
+    finally:
+        for p in running:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+    return [(p.returncode, err) for p, err in zip(running, errors)]
+
+
+def test_commands_saving_at_the_same_time_lose_nothing(tmp_path, capsys):
+    """例如 cron 的任务还没做完，又手工执行了一条。以前清单是不加锁的读、改、写，后写的把先写的盖掉：正文还在磁盘上，清单里却没有，
+    证据包、路线归类和钱包提取都看不到它，几条命令却都以退出码 0 结束。"""
+    ids = {name: [str(1900000000000000000 + n * 1000 + i) for i in range(30)] for n, name in enumerate("abc")}
+    for name, some in ids.items():
+        (tmp_path / f"{name}.txt").write_text("".join(f"https://x.com/sample_user/status/{i}\n" for i in some), encoding="utf-8")
+    done = together(tmp_path, BATCH, ids)
+    everything = sorted(i for some in ids.values() for i in some)
+    folder = tmp_path / "out" / "store"
+    assert sorted(json.loads((folder / "manifest.json").read_text(encoding="utf-8"))) == everything
+    assert [code for code, _ in done] == [0, 0, 0], done
+    assert sorted(p.name for p in (folder / "docs").iterdir()) == sorted(f"{i}.{kind}" for i in everything for kind in ("json", "md"))
+    # 没有留下临时文件；锁文件是空的，不会被当成内容
+    assert {p.name for p in folder.iterdir()} == {"docs", "manifest.json", ".lock"} and (folder / ".lock").read_bytes() == b""
+    code, out = R2.run(["evidence", "build"], tmp_path, capsys)
+    assert code == 0 and "来自 90 份资料" in out.out, out.err
+
+
+def test_several_processes_writing_one_file_do_not_trip_over_each_other(tmp_path):
+    """结果表这类整份重写的文件：留下后写完的那一份，而且总是完整的。以前临时文件名是固定的，会互相拿走。"""
+    done = together(tmp_path, SAME_FILE, "abc")
+    assert [code for code, _ in done] == [0, 0, 0], done
+    assert [p.name for p in (tmp_path / "results").iterdir()] == ["same.csv"]
+    text = (tmp_path / "results" / "same.csv").read_text(encoding="utf-8")
+    assert len(text) == 50000 and len(set(text)) == 1
+
+
+@pytest.mark.parametrize("problem", [KeyboardInterrupt(), OSError(errno.ENOSPC, "No space left on device")], ids=["中断", "磁盘满"])
+def test_a_write_that_fails_leaves_the_old_file_and_nothing_else(tmp_path, monkeypatch, problem):
+    """临时文件名带进程号，下一次不会再盖住它：没换上去的要当场删掉。"""
+    def fails(*_args):
+        raise problem
+    write_atomic(tmp_path / "a.json", "old")
+    monkeypatch.setattr(store_mod.os, "replace", fails)
+    with pytest.raises(type(problem)):
+        write_atomic(tmp_path / "a.json", "new")
+    assert [p.name for p in tmp_path.iterdir()] == ["a.json"] and (tmp_path / "a.json").read_text(encoding="utf-8") == "old"
+
+
+def test_an_evidence_file_is_replaced_as_a_whole(tmp_path):
+    """它以前是直接在原处改写的：写到一半出错，原来那份就没有了；同时有人在读，读到的是半份。"""
+    path = tmp_path / "evidence" / "evidence.jsonl"
+    evidence.write_jsonl([{"id": "E-1-001", "snippet": "old"}], path)
+    with pytest.raises(UnicodeEncodeError):
+        evidence.write_jsonl([{"id": "E-1-001", "snippet": "half a character: \ud83d"}], path)
+    assert evidence.load_jsonl(path)["E-1-001"]["snippet"] == "old" and [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+HOLD_THE_LOCK = '''
+import sys, time
+from pathlib import Path
+from pm_information.store import write_lock
+with write_lock(Path(sys.argv[1])):
+    print("locked", flush=True)
+    time.sleep(60)
+'''
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "notion_state.json"])
+def test_saving_waits_for_the_lock_and_a_killed_process_gives_it_up(tmp_path, make_http, name):
+    store = Store(tmp_path)
+    client = NotionClient(make_http(TN.FakeNotion()), "test-token-value", state_path=store.root / "notion_state.json")
+    save, args = {"manifest.json": (store.save, ()), "notion_state.json": (client.save, ("parent-id",))}[name]
+    holder = start(["-c", HOLD_THE_LOCK, str(store.root)], tmp_path)
+    try:
+        assert holder.stdout.readline().strip() == "locked", holder.communicate(timeout=5)
+        saving = threading.Thread(target=save, args=(TW.post("101", "text"), *args), daemon=True)
+        saving.start()
+        saving.join(0.3)
+        assert saving.is_alive() and [p.name for p in store.root.iterdir()] == [".lock"]
+        holder.kill()                                      # kill -9：来不及做任何收尾
+        saving.join(20)
+        assert not saving.is_alive() and list(json.loads((store.root / name).read_text(encoding="utf-8"))) == ["101"]
+    finally:
+        holder.kill()
+        holder.communicate()
+
+
+def is_locked(folder) -> bool:
+    import fcntl
+    if not (folder / ".lock").exists():
+        return False
+    with open(folder / ".lock", "ab") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def test_nothing_is_locked_while_we_wait_for_the_network(tmp_path, capsys, make_http):
+    """钉住：锁只包住读写本地文件的那一小步。等对方回答时也占着锁，别的命令就要干等几分钟。"""
+    folder, locked = tmp_path / "out" / "store", []
+
+    def watch(answer):
+        def world(*request):
+            locked.append(is_locked(folder))
+            return answer(*request)
+        return world
+    links = tmp_path / "links.txt"
+    links.write_text("".join(f"https://x.com/sample_user/status/{i}\n" for i in (PID, PID2, PID3)), encoding="utf-8")
+    assert R2.run(["x", "batch", str(links)], tmp_path, capsys, transport=watch(TC.world))[0] == 0
+    client = NotionClient(make_http(watch(TN.FakeNotion())), "test-token-value", state_path=folder / "notion_state.json")
+    assert client.save(TN.big_doc(250), "parent-id").action == "created"
+    assert (folder / ".lock").exists() and len(locked) == 3 + 4 and not any(locked)
+
+
+@pytest.mark.parametrize("answer", [None, 502], ids=["正常", "建页的回应丢了"])
+def test_pushes_at_the_same_time_each_keep_their_own_page(tmp_path, make_http, answer):
+    """推送一条要好几个请求，这期间另外两条命令也各推送完一条，标题还相同。以前只在开头读一次记录：写回时把别人的盖掉，下次再推送就建出
+    第二个页面；建页的结果不确定、按标题去找时，又会把别人刚建的页面认成自己的，正文就不写了。"""
+    server, state = TN.FakeNotion(), tmp_path / "store" / "notion_state.json"
+    first, *others = docs = [replace(TN.big_doc(n), doc_id=doc_id) for doc_id, n in (("101", 120), ("102", 3), ("103", 3))]
+
+    def push(doc, handler=server) -> str:
+        return NotionClient(make_http(handler), "test-token-value", state_path=state).save(doc, "parent-id").action
+
+    def meanwhile(req):
+        if req.method != "GET" and others:                 # 建页时一次，接着的那个请求（追加内容，或者按标题去找）时又一次
+            assert push(others.pop(0)) == "created"
+            if answer and req.url.path == "/v1/pages":
+                return httpx.Response(answer)
+        return server(req)
+    assert push(first, meanwhile) == "created" and not others
+    remembered = json.loads(state.read_text(encoding="utf-8"))
+    assert sorted(remembered) == ["101", "102", "103"] and len({e["page_id"] for e in remembered.values()}) == 3
+    assert all(e["done"] and len(server.pages[e["page_id"]]) == e["total"] for e in remembered.values())
+    assert [push(doc) for doc in docs] == ["exists"] * 3 and len(server.pages) == 3
+
+
+def test_without_file_locks_saving_works_as_before(tmp_path, monkeypatch):
+    """Windows 上没有 fcntl：不加锁，也不能因此用不了。"""
+    code = "import sys; sys.modules['fcntl'] = None; from pm_information import cli, store; print(store.fcntl)"
+    child = start(["-c", code], tmp_path)
+    assert child.communicate(timeout=60)[0].strip() == "None" and child.returncode == 0
+    monkeypatch.setattr(store_mod, "fcntl", None)
+    store = Store(tmp_path)
+    assert store.save(TW.post("101", "text")).action == "created" and list(store.manifest()) == ["101"]
+    assert {p.name for p in store.root.iterdir()} == {"docs", "manifest.json"}
+
+
+@pytest.mark.parametrize("number,works", [(errno.ENOLCK, True), (errno.EOPNOTSUPP, True), (errno.ENOSYS, True), (errno.EIO, False)])
+def test_a_disk_that_does_not_support_locks_can_still_be_written_to(tmp_path, monkeypatch, number, works):
+    """有的网络盘不支持文件锁：和没有 fcntl 一样，不加锁照常存。别的错误不能当成这种情况放过去。"""
+    def flock(*_args):
+        raise OSError(number, os.strerror(number))
+    monkeypatch.setattr(store_mod.fcntl, "flock", flock)
+    store = Store(tmp_path)
+    if works:
+        assert store.save(TW.post("101", "text")).action == "created" and list(store.manifest()) == ["101"]
+        return
+    with pytest.raises(OSError):
+        store.save(TW.post("101", "text"))
+    assert store.manifest() == {}
+
+
+def test_readme_says_what_may_run_at_the_same_time():
+    part = README.split("## 输出文件与字段")[1].split("## 复现验证")[0]
+    for phrase in ("同时执行", "`out/store/.lock`", "`fcntl`", "不加锁", "`wallets export`", "后写完的", "两个页面"):
+        assert phrase in part, phrase
+    account = README.split("**保护账号的四个限制。**")[1].split("\n")[0]
+    assert "每条命令各算各的" in account and "不要同时执行" in account
