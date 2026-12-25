@@ -16,7 +16,8 @@
                       （search 或 timeline_fallback）和各状态的数量（link_statuses）。站内搜索不可用、改读了账号时间线
                       （timeline_fallback）的，上面几条都满足也只记 degraded，不记 passed。
                       本机确实没有可用的工具（没装，或装着的都没登录）才记 skipped；站内搜索不可用时不会记 skipped，
-                      指定的工具没装或没登录、本机却还装着另一个时也不会：记 failed，不擅自换过去试
+                      检索到一半才报没登录（哪怕前面都是 0 条），或者指定的工具没装、没登录而本机还装着另一个时
+                      也不会：记 failed，不擅自换过去试
   3 x-batch           把清单里的帖子保存到本地资料库
   4 html-notion       用 HTML 适配器解析自带的样例网页，--dry-run 生成 Notion 请求并通过限制检查
   5 evidence          生成证据包，引用检查能通过，也能发现写错的数字
@@ -36,6 +37,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,12 +66,13 @@ def rows(path: Path) -> list[dict]:
 
 def x_cli_search(out: Path, tool: str, run) -> tuple[int, str, bool]:
     """用指定的工具（或 auto）检索两个关键词，结果写进 x/search_results_cli.csv。返回（退出码，输出，是不是没有用上工具）。
-    没有用上：没装，或者没登录。站内搜索不可用、检索到一半才报没登录的，工具已经回答过，不算。"""
+    没有用上：没装，或者没登录。站内搜索不可用、检索到一半才报没登录的，工具已经回答过，不算；前面几个词都是 0 条也一样。"""
     conf, cli_csv = out / "x_backend.toml", out / "x" / "search_results_cli.csv"
     conf.write_text(f'[x.cli]\nbackend = "{tool}"\n', encoding="utf-8")
     code, text = run(out, "--config", str(conf), "x", "search", *sum((["--query", q] for q in QUERIES), []),
                      "--source", "cli", "--out", str(cli_csv))
-    answered = "站内搜索不可用" in text or cli_csv.is_file()
+    done = re.search(r"已完成 (\d+)/\d+ 次检索", text)        # 命令中途停下来时自己说的。不看结果文件在不在：0 条时不写文件
+    answered = "站内搜索不可用" in text or bool(done and int(done.group(1)))
     return code, text, (code == 2 and not answered
                         and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")))
 

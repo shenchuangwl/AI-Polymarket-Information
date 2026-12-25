@@ -760,6 +760,20 @@ def test_an_incomplete_search_says_so_on_stderr(tmp_path, capsys, second, code):
     assert got == code and "结果不完整" in out.err and "结果不完整" not in out.out
 
 
+@pytest.mark.parametrize("answers,line", [
+    ([X.oc_not_logged_in()], "出错前已完成 0/3 次检索"), ([X.out([]), X.oc_not_logged_in()], "出错前已完成 1/3 次检索"),
+    ([X.out([]), X.Completed(0, "<html>changed</html>", ""), X.oc_http(429)], "出错前已完成 2/3 次检索，其中 1 次没有成"),
+    ([X.out([]), KeyboardInterrupt()], "中断前已完成 1/3 次检索"),
+    ([X.out([X.oc_post(PID, HIT)]), X.oc_not_logged_in()], "出错前已完成 1/3 次检索"),
+])
+def test_a_search_that_stops_says_how_far_it_got(tmp_path, capsys, answers, line):
+    """不论取回几条都说：0 条也是工具给出的回答，和一次都没做成不一样。"""
+    code, out = R2.run(["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--query", "b", "--query", "c"],
+                       tmp_path, capsys, opencli(*answers))
+    assert code != 0 and line in out.err.splitlines() and "次检索" not in out.out.replace("将发起 3 次检索", ""), out.err
+    assert (tmp_path / "out").exists() is ("已取回 1 条" in out.err)       # 一条都没取回，就什么也不写
+
+
 def test_the_paid_search_says_so_too(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("X_BEARER_TOKEN", "FAKE_X_TOKEN_abc123XYZ")
     post = {"id": "1900000000000000009", "author_id": "7", "text": "first hit", "created_at": "2026-12-01T00:00:00Z"}
@@ -1715,6 +1729,30 @@ def test_exit_2_is_not_a_skip_once_the_tool_has_answered(tmp_path, capsys, tools
     assert detail["exit_code"] == 2 and ok is False, what
 
 
+FIRST_ANSWERS = {"退出码 66": X.oc_err("EMPTY_RESULT", "twitter search returned no data"), "空的列表": X.out([]),
+                 "这个词没有成": X.oc_err("COMMAND_EXEC", "Twitter API response payload is malformed")}
+
+
+@pytest.mark.parametrize("backend", ["auto", "opencli"])
+@pytest.mark.parametrize("first", FIRST_ANSWERS.values(), ids=FIRST_ANSWERS)
+def test_an_empty_answer_is_an_answer_too(tmp_path, capsys, monkeypatch, backend, first):
+    """第一个词搜到 0 条，第二个词时会话失效：工具明明用上了。以前看的是结果文件在不在，0 条时不写文件，就记成“本机没有可用的工具”，
+    整体以退出码 0 结束。"""
+    tools = opencli(first, X.oc_not_logged_in())
+    code, summary, steps = run_verify_script(tmp_path, capsys, monkeypatch, tools, backend)
+    assert steps["x-cli-search"] == "failed" and summary["result"] == "failed" and code == 1, summary
+    assert tools.subs() == [("opencli", "search")] * 2
+
+
+@pytest.mark.parametrize("backend", ["auto", "opencli"])
+def test_a_tool_that_never_answered_is_still_a_skip(tmp_path, capsys, monkeypatch, backend):
+    """对照：一开始就没登录，一次检索也没有做成。"""
+    tools = opencli(X.oc_not_logged_in())
+    code, summary, steps = run_verify_script(tmp_path, capsys, monkeypatch, tools, backend)
+    assert steps["x-cli-search"] == "skipped" and summary["result"] == "passed_with_skips" and code == 0, summary
+    assert tools.subs() == [("opencli", "search")]
+
+
 def test_only_a_machine_without_any_usable_tool_is_skipped(tmp_path, capsys, monkeypatch):
     """auto 只用排在最前面的工具：它没登录、另一个好好的，不能说成“本机没有可用的工具”而跳过。"""
     def tools(second):
@@ -1760,7 +1798,7 @@ def test_naming_a_logged_out_tool_does_not_end_as_passed(tmp_path, capsys):
 def test_script_and_readme_say_when_the_step_is_skipped():
     script = (TC.ROOT / "scripts" / "verify_newstd.py").read_text(encoding="utf-8").split("from __future__")[0]
     for text in (script, README.split("## 复现验证")[1].split("## 常见问题")[0]):
-        assert "没装，或装着的都没登录" in text and "站内搜索不可用时不会记" in text
+        assert "没装，或装着的都没登录" in text and "站内搜索不可用时不会记" in text and "检索到一半才报没登录" in text
 
 
 def test_readme_no_longer_says_that_releases_are_unverified():

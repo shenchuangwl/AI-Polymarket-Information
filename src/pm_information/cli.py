@@ -507,8 +507,10 @@ def _x_search_cli(ctx: Context, queries: list[str], timeframe: str, variants: di
         xs.gather_cli(backend, remote, limit, fallback_accounts=fallback,
                       fallback_limit=int(xc.get("fallback_limit", 20)), into=got, notify=say)
     except (Exception, KeyboardInterrupt) as exc:          # 限流、超时、未登录、中断、预料之外的错误：已取回的先写下来再往外抛
+        when = "中断前" if isinstance(exc, KeyboardInterrupt) else "出错前"
+        say(f"{when}已完成 {got.search_ok + got.search_failed}/{len(remote)} 次检索"       # 搜到 0 条也算：工具给出过回答
+            + (f"，其中 {got.search_failed} 次没有成" if got.search_failed else ""), err=True)
         if got.items:
-            when = "中断前" if isinstance(exc, KeyboardInterrupt) else "出错前"
             try:
                 rows, _, kept, _, _ = write()
                 say(f"{when}已取回 {len(kept)} 条，已写入结果表：{out}（检索没有做完，结果不完整）", err=True)
