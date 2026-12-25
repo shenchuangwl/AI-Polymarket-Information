@@ -756,11 +756,11 @@ def test_expand_returns_none_only_for_links_that_do_not_exist(make_http, status)
     assert wallets.expand(make_http(lambda req: httpx.Response(status)), "https://t.co/aaa111") is None
 
 
-@pytest.mark.parametrize("status", [429, 503, 403])
-def test_refused_short_links_are_failures_that_are_not_cached_and_are_retried(tmp_path, capsys, status):
+@pytest.mark.parametrize("status,failed", [(429, 1), (503, 2), (403, 2)])           # 限流：问到第一个就停
+def test_refused_short_links_are_failures_that_are_not_cached_and_are_retried(tmp_path, capsys, status, failed):
     TW.fill_store(tmp_path, [TW.post("101", "profile https://t.co/aaa111 and https://t.co/bbb222")])
     code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=lambda req: httpx.Response(status))
-    assert code == 3 and "新展开 0 个" in out.out and "失败 2 个" in out.out and "短链接" in out.err
+    assert code == 3 and "新展开 0 个" in out.out and f"失败 {failed} 个" in out.out and "短链接" in out.err
     assert cache_of(tmp_path)["links"] == {}                                     # 没有被当成“没有目标”写进缓存
     world = TW.World()
     code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=world)
@@ -773,7 +773,7 @@ def test_one_refused_link_does_not_fail_the_run_and_missing_links_are_cached(tmp
     def world(req):
         code = req.url.path.strip("/")
         if code == "bbb222":
-            return httpx.Response(429)
+            return httpx.Response(503)                     # 原来用的是 429：现在限流一次就停，退出码 3（见第三轮的测试）
         return httpx.Response(301, headers={"Location": TW.TARGETS[code]}) if code in TW.TARGETS else httpx.Response(404)
     code, out = run(["wallets", "export", "--expand-links"], tmp_path, capsys, transport=world)
     assert code == 0 and "新展开 2 个" in out.out and "失败 1 个" in out.out and "再执行一次会接着试" in out.out
@@ -894,9 +894,9 @@ def test_damaged_cache_entries_are_treated_as_missing_not_trusted_and_not_fatal(
 
 @pytest.mark.parametrize("payload", [[{"name": "Sample-Trader"}], {"profiles": {"items": []}}, {"profiles": "none"},
                                      "text", 5])
-def test_resolve_handle_reports_an_unexpected_shape_as_failed(make_http, payload):
+def test_resolve_handle_reports_an_unexpected_shape_as_refused(make_http, payload):
     http = make_http(lambda req: httpx.Response(200, json=payload))
-    assert wallets.resolve_handle(http, TW.SEARCH, "Sample-Trader") == (None, "failed")
+    assert wallets.resolve_handle(http, TW.SEARCH, "Sample-Trader") == (None, "refused")
 
 
 def test_resolve_handle_treats_an_absent_or_empty_list_as_not_found(make_http):
@@ -914,8 +914,10 @@ def test_search_answering_in_an_unknown_shape_is_not_cached_as_not_found(tmp_pat
             return httpx.Response(301, headers={"Location": TW.TARGETS["aaa111"]})
         return httpx.Response(200, json={"profiles": {"items": [{"name": "Sample-Trader", "proxyWallet": W4}]}})
     code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
-    assert code == 3 and "查询失败 1 个" in out.out and "AttributeError" not in out.err
-    assert cache_of(tmp_path) == {"links": {"https://t.co/aaa111": TW.TARGETS["aaa111"]}, "handles": {}}
+    assert code == 0 and "被拒绝 1 个" in out.out and "没查到 0 个" in out.out and out.err == ""
+    cached = cache_of(tmp_path)
+    assert cached["links"] == {"https://t.co/aaa111": TW.TARGETS["aaa111"]}
+    assert cached["handles"]["sample-trader"]["status"] == "refused"             # 带期限的“被拒绝”，不是“没有这个人”
 
 
 def test_only_well_formed_wallets_reach_the_leads():

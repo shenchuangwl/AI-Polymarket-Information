@@ -15,9 +15,12 @@ import html
 import json
 import re
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Iterable, Mapping
 from urllib.parse import urljoin, urlsplit
+
+import httpx
 
 from .http import Http, NetworkError
 from .log import redact
@@ -152,19 +155,66 @@ def profile_ref(url: str) -> tuple[str, str] | None:
     return ("wallet", as_addr.group(1).lower()) if as_addr else ("handle", m.group(1))
 
 
-class LinkExpandError(NetworkError):
-    """短链接服务给了预料之外的回应（限流、拒绝、5xx、没有跳转目标）：这次没有展开成，不进缓存，下次再试。"""
+class BadAnswer(NetworkError):
+    """对方回了话，但没有给出能用的结果。status 是 HTTP 状态码，retry_after 是它给的 Retry-After（原文，可能是空的）。
+
+    refused：只是这一条被拒绝（没有跳转目标，或者 429、403、5xx 以外的错误状态），别的条目照常能问：记成带期限的
+    refused。429、403、5xx 说的是对方现在整体不答：不进缓存，下次再试；问到第几次停由 AskGuard 决定。"""
+
+    def __init__(self, message: str, resp: httpx.Response):
+        super().__init__(message)
+        self.status, self.retry_after = resp.status_code, resp.headers.get("Retry-After") or ""
+
+    @property
+    def refused(self) -> bool:
+        return self.status not in (403, 429) and self.status < 500
+
+
+NO_RETRY: frozenset[int] = frozenset()                     # 429、5xx 不在 HTTP 层重试：停还是接着问，由外面的循环决定
+STOP_AFTER = 3
+
+
+def retry_after_note(value: str) -> str:
+    """对方给的 Retry-After → 一句话。只认秒数和 HTTP 日期两种写法，别的内容不转述。"""
+    text = value.strip()
+    if re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,3})?", text):
+        return f"对方要求等 {text} 秒再试（Retry-After）"
+    try:
+        when = parsedate_to_datetime(text).astimezone(timezone.utc)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return "对方没有说要等多久（没有可用的 Retry-After）"
+    return f"对方要求等到 {when:%Y-%m-%dT%H:%M:%SZ} 再试（Retry-After）"
+
+
+class AskGuard:
+    """逐条去问的循环什么时候停：限流（429）一次就停；403、5xx、连不上，连续 STOP_AFTER 次就停。
+    中间只要有一条得到了回答（包括“没有这个人”“这一条被拒绝”），就从头数起。"""
+
+    def __init__(self, doing: str):
+        self.doing, self.in_a_row, self.reason = doing, 0, ""
+
+    def answered(self) -> None:
+        self.in_a_row = 0
+
+    def failed(self, exc: NetworkError) -> None:
+        self.in_a_row += 1
+        retry_after = getattr(exc, "retry_after", "")
+        if getattr(exc, "status", None) == 429:
+            self.reason = f"{self.doing}时被限流了（HTTP 429），已停止：{retry_after_note(retry_after)}"
+        elif self.in_a_row >= STOP_AFTER:
+            self.reason = (f"{self.doing}时连续 {self.in_a_row} 次没有问成，已停止：{exc}"
+                           + (f"；{retry_after_note(retry_after)}" if retry_after else ""))
 
 
 def expand(http: Http, link: str) -> str | None:
-    """短链接指向哪里。只发一次请求、只读第一跳，不去访问它指向的网站。不是短链接的一律拒绝（不拿任意地址去发请求）。
+    """短链接指向哪里。只读第一跳，不去访问它指向的网站。不是短链接的一律拒绝（不拿任意地址去发请求）。
 
-    只有 404 和 410 算“没有这个短链接”，返回 None（调用方可以把它记进缓存）。限流（429）、拒绝（403）、5xx、
-    跳转却没给目标、200 却找不到跳转目标（拦截页），都抛 LinkExpandError；连不上抛 NetworkError。两者都由调用方计为失败。"""
+    只有 404 和 410 算“没有这个短链接”，返回 None（调用方可以把它记进缓存）。别的回应——限流、拒绝、5xx、跳转却没给目标、
+    200 却找不到跳转目标（拦截页或警告页）——都抛 BadAnswer；连不上抛 NetworkError。"""
     parts = urlsplit(link)
     if parts.scheme != "https" or (parts.hostname or "").lower() not in SHORT_HOSTS:
         raise ValueError(f"不是短链接：{redact(link)[:60]}")
-    resp = http.request("GET", link, follow_redirects=False)
+    resp = http.request("GET", link, follow_redirects=False, retry_statuses=NO_RETRY)
     code = resp.status_code
     if code in (404, 410):
         return None
@@ -172,35 +222,40 @@ def expand(http: Http, link: str) -> str | None:
         target = resp.headers.get("Location") or ""
         if target:
             return urljoin(link, target)
-        raise LinkExpandError(f"短链接服务返回 HTTP {code}，但没有给出跳转目标")
+        raise BadAnswer(f"短链接服务返回 HTTP {code}，但没有给出跳转目标", resp)
     if code == 200:                                        # 对浏览器它回一个带 meta refresh 的页面
         m = _META_REFRESH.search(resp.text) or _JS_REPLACE.search(resp.text)
         if m:
             return html.unescape(m.group(1).replace("\\/", "/"))
-        raise LinkExpandError("短链接服务返回了一个没有跳转目标的页面（可能是拦截页）")
-    raise LinkExpandError(f"短链接服务返回 HTTP {code}")
+        raise BadAnswer("短链接服务返回了一个没有跳转目标的页面（可能是拦截页）", resp)
+    raise BadAnswer(f"短链接服务返回 HTTP {code}", resp)
 
 
 def resolve_handle(http: Http, search_url: str, handle: str) -> tuple[str | None, str]:
-    """用户名 → (钱包地址, 状态)。状态：resolved | not_found | ambiguous | failed。
+    """用户名 → (钱包地址, 状态)。状态：resolved | not_found | ambiguous | refused。
 
     只认名字完全相同（不分大小写）的用户：一个都没有是 not_found；不止一个是 ambiguous——先数人头再看钱包，
     两个同名用户里只有一个有钱包也算不止一个；都不猜。接口一次最多回 20 条，满 20 条时规则不变。
-    回应的形状不认识（最外层不是对象、profiles 不是列表）是 failed：接口改了格式不能当成“没有这个人”记进缓存。"""
-    resp = http.get(search_url, params={"q": handle, "search_profiles": "true", "limit_per_type": 20})
+    接口拒绝这个名字（429、403 以外的 4xx）、回应的形状不认识（不是 JSON、最外层不是对象、profiles 不是列表）是 refused：
+    不能当成“没有这个人”。429、403、5xx 抛 BadAnswer，连不上抛 NetworkError：这次没有问成。"""
+    resp = http.get(search_url, params={"q": handle, "search_profiles": "true", "limit_per_type": 20},
+                    retry_statuses=NO_RETRY)
     if resp.status_code != 200:
-        return None, "failed"
+        problem = BadAnswer(f"用户搜索接口返回 HTTP {resp.status_code}", resp)
+        if problem.refused:
+            return None, "refused"
+        raise problem
     try:
         data = resp.json()
     except ValueError:
-        return None, "failed"
+        return None, "refused"
     if not isinstance(data, dict):
-        return None, "failed"
+        return None, "refused"
     profiles = data.get("profiles")
     if profiles is None:                                   # 没有这个键或是 null：没有搜到用户
         profiles = []
     if not isinstance(profiles, list):
-        return None, "failed"
+        return None, "refused"
     owners = {str(p.get("proxyWallet") or "").strip().lower() for p in profiles
               if isinstance(p, dict) and str(p.get("name") or "").lower() == handle.lower()}
     if len(owners) > 1:
@@ -211,7 +266,7 @@ def resolve_handle(http: Http, search_url: str, handle: str) -> tuple[str | None
 
 # ---- 查询缓存（link_cache.json）
 
-NEGATIVE = ("not_found", "ambiguous")                      # 这两种结果有期限：对方以后可能改名、注册
+NEGATIVE = ("not_found", "ambiguous", "refused")           # 这几种结果有期限：对方以后可能改名、注册，或者不再拒绝
 
 
 def _age_days(stamp: object, now: datetime) -> float | None:
@@ -222,13 +277,23 @@ def _age_days(stamp: object, now: datetime) -> float | None:
     return (now - then).total_seconds() / 86400
 
 
-def read_cache(path: str | Path, negative_days: float, now: datetime | None = None) -> tuple[dict[str, str], dict[str, dict]]:
+def link_target(hit: object) -> str:
+    """缓存里一个短链接的结果 → 目标地址。没有这个短链接、被拒绝、还没问过的，都是空字符串。"""
+    return hit if isinstance(hit, str) else ""
+
+
+def read_cache(path: str | Path, negative_days: float, now: datetime | None = None) -> tuple[dict, dict[str, dict]]:
     """读缓存并逐项校验，返回（短链接 → 目标，用户名 → {wallet, status, checked_at}）。读不了、不合格的都当作没有缓存：
 
-    - 最外层必须是对象；短链接的目标必须是字符串（空字符串表示“没有这个短链接”）。
-    - 用户名条目：resolved 的钱包必须是合法地址；not_found / ambiguous 的钱包必须为空，并且要有查询时间，
-      超过 negative_days 天（或时间在未来）的作废，下次重新查。别的状态一律不认。"""
+    - 最外层必须是对象；短链接的目标是字符串（空字符串表示“没有这个短链接”），或者被拒绝的
+      {"status": "refused", "checked_at": …}。
+    - 用户名条目：resolved 的钱包必须是合法地址；not_found / ambiguous / refused 的钱包必须为空。别的状态一律不认。
+    - 否定结果要有查询时间，超过 negative_days 天（或时间在未来）的作废，下次重新问。"""
     now = now or datetime.now(timezone.utc)
+
+    def fresh(stamp: object) -> bool:
+        age = _age_days(stamp, now)
+        return age is not None and -1 <= age <= negative_days
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -236,7 +301,12 @@ def read_cache(path: str | Path, negative_days: float, now: datetime | None = No
     data = data if isinstance(data, dict) else {}
     raw_links = data.get("links") if isinstance(data.get("links"), dict) else {}
     raw_handles = data.get("handles") if isinstance(data.get("handles"), dict) else {}
-    links = {k: v for k, v in raw_links.items() if isinstance(k, str) and isinstance(v, str)}
+    links: dict[str, str | dict] = {}
+    for key, hit in raw_links.items():
+        if isinstance(hit, str):
+            links[key] = hit
+        elif isinstance(hit, dict) and hit.get("status") == "refused" and fresh(hit.get("checked_at")):
+            links[key] = {"status": "refused", "checked_at": hit["checked_at"]}
     handles: dict[str, dict] = {}
     for key, hit in raw_handles.items():
         if not isinstance(key, str) or not isinstance(hit, dict):
@@ -244,14 +314,12 @@ def read_cache(path: str | Path, negative_days: float, now: datetime | None = No
         wallet, status, stamp = hit.get("wallet"), hit.get("status"), hit.get("checked_at")
         if status == "resolved" and is_wallet(wallet):
             handles[key] = {"wallet": wallet, "status": status, "checked_at": stamp if isinstance(stamp, str) else ""}
-        elif status in NEGATIVE and wallet == "":
-            age = _age_days(stamp, now)
-            if age is not None and -1 <= age <= negative_days:
-                handles[key] = {"wallet": "", "status": status, "checked_at": stamp}
+        elif status in NEGATIVE and wallet == "" and fresh(stamp):
+            handles[key] = {"wallet": "", "status": status, "checked_at": stamp}
     return links, handles
 
 
-def dump_cache(links: Mapping[str, str], handles: Mapping[str, dict]) -> str:
+def dump_cache(links: Mapping[str, str | dict], handles: Mapping[str, dict]) -> str:
     return json.dumps({"links": dict(links), "handles": dict(handles)}, ensure_ascii=False, indent=1, sort_keys=True)
 
 

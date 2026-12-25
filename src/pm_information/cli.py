@@ -663,6 +663,7 @@ def cmd_routes(ctx: Context) -> int:
 
 
 CACHE_FLUSH_EVERY = 20                                     # 钱包线索：每新问到这么多个结果，把缓存写一次盘
+PROGRESS_EVERY = 50                                        # 钱包线索：每问这么多个，输出一行进度
 
 
 def cmd_wallets_export(ctx: Context) -> int:
@@ -688,15 +689,17 @@ def cmd_wallets_export(ctx: Context) -> int:
 def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path, limit: int) -> None:
     """短链接 → 个人主页 → 钱包。只读公开内容，不用登录；结果写进缓存，下次不再问。
 
-    缓存每新增 CACHE_FLUSH_EVERY 个结果写一次盘，中断或出错时再写一次：已经问到的不白问。"""
+    缓存每新增 CACHE_FLUSH_EVERY 个结果写一次盘，中断或出错时再写一次：已经问到的不白问。
+    被限流，或者连续几次问不成（见 AskGuard）就停：这次不再发任何请求，已有的结果照常写出，最后报接口不可用（退出码 3）。
+    对方只拒绝某一条时，把它记成带期限的 refused，接着问下一条，不影响退出码。"""
     from .x.search import to_csv
     wcfg = ctx.cfg.get("wallets") or {}
     exclude = {str(a).lower() for a in wcfg.get("exclude") or []}
-    gap = float(wcfg.get("min_interval_seconds", 0.3))
+    gap, keep_days = float(wcfg.get("min_interval_seconds", 0.3)), float(wcfg.get("negative_cache_days", 7))
     search_url = str(wcfg.get("profile_search_url") or "https://gamma-api.polymarket.com/public-search")
     http = ctx.http({"t.co": gap, urlsplit(search_url).netloc: gap})
     cache_path = folder / "link_cache.json"
-    links_cache, handles_cache = wallets_mod.read_cache(cache_path, float(wcfg.get("negative_cache_days", 7)))
+    links_cache, handles_cache = wallets_mod.read_cache(cache_path, keep_days)
     unsaved = 0
 
     def save_cache() -> None:
@@ -712,27 +715,44 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
 
     shorts = wallets_mod.short_links(docs)
     todo = [u for u in shorts if u not in links_cache]
-    new = failed = asked = 0
+    batch = todo[:limit]
+    links_guard, names_guard = wallets_mod.AskGuard("展开短链接"), wallets_mod.AskGuard("查用户名")
+    new = refused = failed = tried = asked = unasked = 0
     last_error = lookup_error = ""
     found: dict[str, dict] = {}
-    counts = {"resolved": 0, "not_found": 0, "ambiguous": 0, "failed": 0}
+    counts = {"resolved": 0, "not_found": 0, "ambiguous": 0, "refused": 0, "failed": 0}
     try:
-        for link in todo[:limit]:
+        for link in batch:
+            tried += 1
             try:
                 links_cache[link] = wallets_mod.expand(http, link) or ""       # 空字符串：没有这个短链接（404、410）
-            except NetworkError as exc:                    # 连不上、限流、拒绝、5xx：不进缓存，下次再试
-                failed += 1
-                last_error = str(exc)
-                continue
-            new += 1
-            remember()
+                new += 1
+            except NetworkError as exc:
+                if getattr(exc, "refused", False):         # 只是这一条被拒绝：记下来，过几天再问
+                    links_cache[link] = {"status": "refused", "checked_at": now_iso()}
+                    refused += 1
+                else:                                      # 连不上、限流、403、5xx：不进缓存，下次再试
+                    failed += 1
+                    last_error = str(exc)
+                    links_guard.failed(exc)
+            if link in links_cache:                        # 得到了回答
+                links_guard.answered()
+                remember()
+            if links_guard.reason:
+                break
+            if tried % PROGRESS_EVERY == 0:
+                say(f"短链接：已问 {tried}/{len(batch)} 个（展开 {new}，被拒绝 {refused}，失败 {failed}）")
         left = max(len(todo) - limit, 0)
         say(f"短链接 {len(shorts)} 个：新展开 {new} 个，用缓存 {len(shorts) - len(todo)} 个，失败 {failed} 个"
             + ("（失败的不进缓存，再执行一次会接着试）" if failed else "")
+            + (f"，被拒绝 {refused} 个（对方没有给出跳转目标，{keep_days:g} 天内不再问）" if refused else "")
+            + (f"，停下来没有问的 {len(batch) - tried} 个" if links_guard.reason else "")
             + (f"，还有 {left} 个没有展开（--max-links {limit}）" if left else ""))
+        if links_guard.reason:
+            say(links_guard.reason)
 
         # 个人主页：短链接指向的，加上正文里直接写出来的
-        sources = [(links_cache.get(link) or "", link, holders) for link, holders in shorts.items()]
+        sources = [(wallets_mod.link_target(links_cache.get(link)), link, holders) for link, holders in shorts.items()]
         sources += [(url, "", holders) for url, holders in wallets_mod.direct_profile_links(docs).items()]
         for target, short, holders in sources:
             ref = wallets_mod.profile_ref(target) if target else None
@@ -742,6 +762,7 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
             entry = found.setdefault(f"{kind}:{value.lower()}", {"kind": kind, "value": value, "wallet": "", "status": "",
                                                                   "profile_url": target, "short_link": short, "docs": []})
             entry["docs"] += [d for d in holders if all(d is not x for x in entry["docs"])]
+        names = {e["value"].lower() for e in found.values() if e["kind"] == "handle"} - set(handles_cache)     # 这次要新问的
         for entry in found.values():
             if entry["kind"] == "wallet":
                 entry["wallet"], entry["status"] = entry["value"], "wallet_in_link"
@@ -750,16 +771,24 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
             else:
                 key = entry["value"].lower()
                 hit = handles_cache.get(key)
+                if hit is None and (links_guard.reason or names_guard.reason):       # 已经停下来：不再发请求
+                    entry["status"] = "handle_not_resolved"
+                    unasked += 1
+                    continue
                 if hit is None:
                     asked += 1
                     try:
                         wallet, status = wallets_mod.resolve_handle(http, search_url, entry["value"])
+                        names_guard.answered()
                     except NetworkError as exc:
                         wallet, status, lookup_error = None, "failed", str(exc)
+                        names_guard.failed(exc)
                     hit = {"wallet": wallet or "", "status": status, "checked_at": now_iso()}
                     if status != "failed":                 # 查询失败的不进缓存，再执行一次会接着查
                         handles_cache[key] = hit
                         remember()
+                    if asked % PROGRESS_EVERY == 0:
+                        say(f"用户名：已问 {asked}/{len(names)} 个")
                 entry["wallet"], entry["status"] = hit["wallet"], hit["status"]
                 counts[hit["status"]] = counts.get(hit["status"], 0) + 1
             if entry["wallet"] in exclude:                 # 合约地址不是钱包
@@ -771,10 +800,15 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
     line = f"个人主页 {len(profiles)} 个：链接里直接带地址的 {len(profiles) - len(handles)} 个，用户名 {len(handles)} 个"
     if handles and ctx.args.resolve_profiles:
         line += (f"（查到钱包 {counts['resolved']} 个，没查到 {counts['not_found']} 个，同名多个 {counts['ambiguous']} 个"
-                 + (f"，查询失败 {counts['failed']} 个；查询失败的不进缓存，再执行一次会接着查" if counts["failed"] else "") + "）")
+                 + (f"，被拒绝 {counts['refused']} 个" if counts["refused"] else "")
+                 + (f"，停下来没有查的 {unasked} 个" if unasked else "")
+                 + (f"，查询失败 {counts['failed']} 个；查询失败的不进缓存，再执行一次会接着查" if counts["failed"] else "")
+                 + (f"；被拒绝的 {keep_days:g} 天内不再问" if counts["refused"] else "") + "）")
     elif handles:
         line += "（加 --resolve-profiles 可以把用户名换成钱包地址）"
     say(line)
+    if names_guard.reason:
+        say(names_guard.reason)
     leads = wallets_mod.build_leads(text_rows, profiles)
     write_atomic(folder / "profile_links.csv", to_csv(
         [{"profile_url": e["profile_url"], "handle": e["value"] if e["kind"] == "handle" else "", "wallet": e["wallet"],
@@ -788,8 +822,12 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
     say(f"钱包线索 {len(unique)} 个（正文里写明的 {by_via['text']}，主页链接里带地址的 {by_via['link']}，按用户名查到的 "
         f"{by_via['profile']}；同一个钱包可能有几种来源）。文件：{folder / 'wallet_leads.csv'}（另有 wallet_leads.txt、"
         "profile_links.csv）")
-    # 结果文件都写出之后再报错：这次新问的全部失败，是对方不可用（退出码 3）；只有一部分失败照常结束
-    if todo[:limit] and new == 0 and failed:
+    # 结果文件都写出之后再报错。中途停下来的，前面成功过多少都是对方不可用（退出码 3）；没有停下来的，
+    # 这次新问的全部失败才是；只有一部分失败、或者只是被拒绝了几条，照常结束
+    if links_guard.reason or names_guard.reason:
+        raise NetworkError(f"{links_guard.reason or names_guard.reason}。结果文件已经写出；没有问到的不进缓存，"
+                           "过一会儿重新执行会接着做")
+    if tried and failed == tried:
         raise NetworkError(f"短链接一个也没有展开（{failed} 个都失败）：{last_error}")
     if asked and counts["failed"] == asked:
         raise NetworkError(f"用户名查询全部失败（{asked} 个）：{lookup_error or '用户搜索接口没有给出可用的回应'}。"
