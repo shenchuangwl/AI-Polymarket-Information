@@ -525,7 +525,7 @@ requirements = "my_requirements.toml"
 | `out/routes/routes.md`、`routes.json` | 每份资料的主路线、全部路线、得分和依据 |
 | `out/wallets/wallet_mentions.csv` | `wallet, source_url, source_type, author, published_at, context, first_seen_at` |
 | `out/wallets/wallet_leads.csv` | `wallet, via, handle, profile_url, short_link, source_url, author, published_at`；`via` 是 `text`（正文里写明）、`link`（主页链接里带地址）或 `profile`（按用户名查到） |
-| `out/wallets/wallet_leads.txt`、`profile_links.csv`、`link_cache.json` | 去重后的钱包地址（每行一个）；每个个人主页的查询结果（`profile_url, handle, wallet, status, short_link, source_url`）；短链接和用户名的查询缓存（其中 `failed` 一栏是上次没有问成的，只用来排先后） |
+| `out/wallets/wallet_leads.txt`、`profile_links.csv`、`link_cache.json` | 去重后的钱包地址（每行一个）；每个个人主页的查询结果（`profile_url, handle, wallet, status, short_link, source_url`）；短链接和用户名的查询缓存（其中 `failed` 一栏是上次没有问成的名单，只用来排先后和分清新旧） |
 | `out/github/` | 候选清单、原始采集记录（`raw/`）、评估结果和报告（见上文） |
 
 CSV 里来自帖子或别人主页的文字列（`author`、`excerpt`、`context`、`handle`）如果以 `=`、`+`、`-`、`@` 开头，前面会加一个单引号：表格软件会把这样的单元格当成公式执行。钱包地址、链接、编号和数字列不动。`digest.md` 的表格单元格里，`|`、`[`、`]`、`!`、`<`、`>`、反引号和反斜杠前面加了反斜杠，帖子里的 Markdown 和 HTML 不会被渲染。
