@@ -14,7 +14,9 @@
                       至少命中 1 条；再用官方嵌入接口逐条核对命中的链接：核对命令的退出码 0，核对的条数等于命中的条数，
                       至少一条 ok、没有 error，not_found 加 unavailable 不超过命中数的一半。摘要里写明方式
                       （search 或 timeline_fallback）和各状态的数量（link_statuses）。站内搜索不可用、改读了账号时间线
-                      （timeline_fallback）的，上面几条都满足也只记 degraded，不记 passed
+                      （timeline_fallback）的，上面几条都满足也只记 degraded，不记 passed。
+                      本机确实没有可用的工具（没装，或装着的都没登录；指定了工具就只看那一个）才记 skipped；
+                      站内搜索不可用时不会记 skipped
   3 x-batch           把清单里的帖子保存到本地资料库
   4 html-notion       用 HTML 适配器解析自带的样例网页，--dry-run 生成 Notion 请求并通过限制检查
   5 evidence          生成证据包，引用检查能通过，也能发现写错的数字
@@ -41,6 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 QUERIES = ["polymarket crypto 5min", "polymarket btc 5min"]
+X_TOOLS = ("opencli", "twitter-cli")
 SAMPLE_URL = "https://x.com/sample_user/status/1900000000000000001"
 SAMPLE_PAGE = ROOT / "tests" / "fixtures" / "sample_article.mhtml"
 REPORTS = ["F-01_project_scores.csv", "F-02_tech_stack.md", "G-01_match_scores.csv", "G-02_rule_results.csv",
@@ -60,13 +63,14 @@ def rows(path: Path) -> list[dict]:
 
 def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | str | None, dict]:
     """可选步骤：经本机会话后端检索两个关键词，再用官方嵌入接口逐条核对命中的链接。返回（结果，摘要）。
-    结果是 True（通过）、False（未通过）、"degraded" 或 None（没有启用、没装工具、没登录：记为跳过）。
+    结果是 True（通过）、False（未通过）、"degraded" 或 None（没有启用，或者本机没有可用的工具：记为跳过）。
 
     核对的判定：核对命令正常结束，核对的条数等于命中的条数（按帖子编号去重），至少一条 ok（确实存在且公开），
     没有 error（都核对成了），not_found 加 unavailable 不超过命中数的一半（后端返回的帖子，官方接口说不存在或看不了的，
     不能占多数）。各状态的数量写在摘要的 link_statuses 里。
 
     站内搜索不可用、改读了账号时间线时，方式写 timeline_fallback，别的都满足也只算 "degraded"：接口异常不能判定为通过。
+    也不能记为跳过：跳过只留给“本机确实没有可用的工具”，即一个都没装，或者装着的都没登录（指定了工具就只看那一个）。
     摘要只有计数、工具名和方式，不含帖子正文、账号名和路径。"""
     if backend == "off":
         return None, {"reason": "没有用 --x-backend 启用"}
@@ -78,8 +82,16 @@ def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | str | None
         old.unlink(missing_ok=True)
     code, text = run(out, "--config", str(conf), "x", "search", *sum((["--query", q] for q in QUERIES), []),
                      "--source", "cli", "--out", str(cli_csv))
-    if code == 2 and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")):
-        return None, {"reason": "本机没有可用的工具，或工具没有登录", "exit_code": code, "backend": backend}
+    answered = "站内搜索不可用" in text or cli_csv.is_file()               # 工具已经用上了：后来才出的错，不是“没有可用的工具”
+    if code == 2 and not answered and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")):
+        # auto 只用排在最前面的工具。它没登录时，另一个可能好好的：单独试一下，都不行才是跳过
+        first = next((t for t in X_TOOLS if f"本机 {t}（" in text), "") if backend == "auto" else ""
+        usable = [t for t in X_TOOLS if first and t != first and cli_search_step(out, t, run)[0] is not None]
+        if usable:
+            return False, {"reason": f"首选的 {first} 没有登录，没有检索；本机的 {'、'.join(usable)} 可以用", "exit_code": code,
+                           "backend": backend}
+        return None, {"reason": "本机没有可用的工具：没有安装，或装着的都没有登录" if backend == "auto" else
+                      f"指定的 {backend} 没有安装，或者没有登录", "exit_code": code, "backend": backend}
     found = rows(cli_csv) if cli_csv.is_file() else []
     sources = sorted({r["source"] for r in found})
     timeline = "不是全站搜索" in text or any(src.rsplit(":", 1)[-1] in ("tweets", "user-posts") for src in sources)

@@ -1041,6 +1041,67 @@ def test_a_fallback_whose_links_do_not_check_out_is_failed_not_degraded(tmp_path
     assert ok is False and detail["mode"] == "timeline_fallback" and detail["link_statuses"] == {"not_found": 1}
 
 
+def test_a_check_that_reports_failure_after_writing_everything_is_not_a_pass(tmp_path, capsys):
+    """4 条都核对完、写出来全是 ok，核对命令却以 1 退出：不算通过。去掉“退出码为 0”这个条件时，只有这条会失败。"""
+    real = in_process(four_hits(), capsys)
+
+    def failing(out, *args, env=None):
+        code, text = real(out, *args)
+        return (1 if "verify-links" in args else code), text
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "opencli", run=failing)
+    assert ok is False and detail["verify_links_exit_code"] == 1 and detail["link_statuses"] == {"ok": 4} and detail["matched_posts"] == 4
+
+
+@pytest.mark.parametrize("second", [None, NOT_LOGGED_IN])
+def test_a_broken_site_search_is_degraded_even_when_the_other_tool_is_logged_out(tmp_path, capsys, monkeypatch, second):
+    """opencli 的站内搜索 404，twitter-cli 装着但没登录（或 Cookie 失效）：以前这一步记成 skipped，整体 passed_with_skips、退出码 0，
+    比只装 opencli 时（degraded）还宽。1.1.0 同场景是 failed。"""
+    if second is not None:
+        R2.with_cookies(monkeypatch)
+    code, summary, steps = run_verify_script(tmp_path, capsys, monkeypatch, two_tools("opencli", second), "auto")
+    assert (steps["x-cli-search"], summary["result"], code) == ("degraded", "degraded", 4), summary
+
+
+def test_a_broken_site_search_with_nothing_useful_in_the_timelines_is_failed(tmp_path, capsys):
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "auto", run=in_process(two_tools("opencli", text="weather report"), capsys))
+    assert ok is False and detail["matched_posts"] == 0 and detail["mode"] == "timeline_fallback"
+
+
+@pytest.mark.parametrize("tools,what", [
+    (lambda: opencli(X.oc_http(404)).on("opencli", "tweets", X.oc_not_logged_in()), "站内搜索不可用之后，读账号时才报没有登录"),
+    (lambda: opencli(X.out([X.oc_post(PID, HIT)]), X.oc_not_logged_in()), "检索到一半会话失效"),
+])
+def test_exit_2_is_not_a_skip_once_the_tool_has_answered(tmp_path, capsys, tools, what):
+    """退出码 2、文字里也有“没有登录”，但工具明明用过了：不是“本机没有可用的工具”。"""
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "opencli", run=in_process(tools(), capsys))
+    assert detail["exit_code"] == 2 and ok is False, what
+
+
+def test_only_a_machine_without_any_usable_tool_is_skipped(tmp_path, capsys, monkeypatch):
+    """auto 只用排在最前面的工具：它没登录、另一个好好的，不能说成“本机没有可用的工具”而跳过。"""
+    def tools(second):
+        return X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", X.oc_not_logged_in()) \
+            .on("twitter", "search", second)
+    step = R2.verify_script().cli_search_step
+    R2.with_cookies(monkeypatch)
+    ok, detail = step(tmp_path / "a", "auto", run=in_process(tools(X.tw_ok([X.tw_post(PID, HIT)])), capsys))
+    assert ok is False and detail["exit_code"] == 2 and "opencli" in detail["reason"] and "twitter-cli" in detail["reason"]
+    ok, detail = step(tmp_path / "b", "auto", run=in_process(tools(NOT_LOGGED_IN), capsys))
+    assert ok is None and "登录" in detail["reason"]        # 两个都没登录：确实没有可用的，才是跳过
+    ok, detail = step(tmp_path / "c", "auto", run=in_process(X.FakeTools(installed=()), capsys))
+    assert ok is None and detail["exit_code"] == 2
+    chosen = tools(X.tw_ok([X.tw_post(PID, HIT)]))
+    ok, detail = step(tmp_path / "d", "opencli", run=in_process(chosen, capsys))
+    assert ok is None and "指定的 opencli" in detail["reason"]      # 点名用哪个就只看哪个：不会擅自去用另一个，也不说成“本机没有”
+    assert ("twitter", "search") not in chosen.subs()
+
+
+def test_script_and_readme_say_when_the_step_is_skipped():
+    script = (TC.ROOT / "scripts" / "verify_newstd.py").read_text(encoding="utf-8").split("from __future__")[0]
+    for text in (script, README.split("## 复现验证")[1].split("## 常见问题")[0]):
+        assert "没装，或装着的都没登录" in text and "站内搜索不可用时不会记" in text
+
+
 def test_readme_no_longer_says_that_releases_are_unverified():
     """两次发布之后都用 wheel 装过、跑过，发版步骤也执行过两次：“发布之后补验”已经过时。"""
     assert "补验" not in README and "pip install <文件名>.whl` 安装。" in README
