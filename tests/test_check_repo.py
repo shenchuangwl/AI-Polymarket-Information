@@ -177,12 +177,15 @@ def test_this_repository_passes_its_own_check():
 
 
 def test_own_check_is_skipped_outside_a_git_checkout(tmp_path):
-    """把这个测试文件和脚本拷到一个不是 git 仓库的目录里再跑：应该跳过，而不是失败。"""
+    """把这个测试文件和脚本拷到一个不是 git 仓库的目录里再跑：应该跳过，而不是失败。
+
+    临时目录可能就在某个项目目录里（TMPDIR 指到那里时），pytest 会读上层的 pyproject.toml，所以把 addopts 清空。
+    """
     for name in ("tests/test_check_repo.py", "scripts/check_repo.py"):
         target = tmp_path / "copy" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((ROOT / name).read_bytes())
-    res = subprocess.run([sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rs",
+    res = subprocess.run([sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-o", "addopts=", "-q", "-rs",
                           "tests/test_check_repo.py", "-k", "test_this_repository_passes_its_own_check"],
                          cwd=tmp_path / "copy", capture_output=True, text=True)
     assert res.returncode == 0 and "1 skipped" in res.stdout and "failed" not in res.stdout, res.stdout[-600:]
