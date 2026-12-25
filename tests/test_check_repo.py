@@ -129,6 +129,24 @@ def test_x_login_cookies_in_browser_exports_cookie_files_and_command_lines_are_b
     assert "ok.json" not in res.stdout and "ok.txt" not in res.stdout                # 占位符、别的 Cookie、说明文字不拦
 
 
+def test_x_login_cookies_aligned_with_spaces_or_inside_brackets_are_blocked(tmp_path):
+    """名字和值之间用一长串空格对齐的写法：40 位的 auth_token 没有别的规则兜底，漏了就直接放行。"""
+    auth, ct0 = HEX[:10] * 4, HEX * 2
+    res = check(tmp_path, {
+        "aligned.yaml": "".join(f"twitter_auth_token:{' ' * n}{auth}\n" for n in (7, 8, 9, 40)),
+        "aligned.toml": f'auth_token{" " * 12}= "{auth}"\nauth_token =   {" " * 9}"{auth}"\n',
+        "aligned.conf": f"ct0{' ' * 10}= {ct0}\n",
+        "spaced.json": f'{{"auth_token"   :   "{auth}"}}\n',
+        "brackets.py": f"auth_token=['{auth}']\nauth_token=('{auth}')\ncookies = {{'auth_token': ('{auth}')}}\n",
+        "ok.yaml": f"auth_token:{' ' * 20}<AUTH_TOKEN>\nct0:{' ' * 20}# 从浏览器里复制\nguest_id:{' ' * 12}{auth}\n",
+    })
+    assert res.returncode == 1 and auth not in res.stdout and ct0 not in res.stdout
+    for expected in ("aligned.yaml:1", "aligned.yaml:2", "aligned.yaml:3", "aligned.yaml:4", "aligned.toml:1", "aligned.toml:2",
+                     "aligned.conf:1", "spaced.json:1", "brackets.py:1", "brackets.py:2", "brackets.py:3"):
+        assert f"{expected}: X 登录 Cookie" in res.stdout, expected
+    assert "ok.yaml" not in res.stdout                                    # 占位符、注释、别的 Cookie 不拦
+
+
 def test_long_hex_with_a_0x_prefix_is_not_reported_as_a_cookie(tmp_path):
     """0x 开头的是链上的东西（65 字节的签名是 130 位十六进制，调用数据更长），不是 ct0。"""
     res = check(tmp_path, {"sig.py": f"SIG = '0x{HEX * 8}1b'\nDATA = '0X{HEX * 20}'\n",

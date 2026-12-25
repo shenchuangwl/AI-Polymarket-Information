@@ -52,8 +52,9 @@ RULES = {
     "带密钥的节点地址": r"(?:infura\.io/v3|alchemy\.com/v2|quiknode\.pro)/[A-Za-z0-9_-]{16,}",
     "私钥": r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?i:private[_ ]?key)\w*[\"']?\s*[:=]\s*[\"']?(?:0x)?[0-9a-fA-F]{64}\b",
     "助记词": r"(?i)(?:mnemonic|seed(?:[ _-]?phrase)?|recovery[ _-]?phrase|助记词)\W{1,12}(?:[a-z]{3,8}[ ,]+){11,23}[a-z]{3,8}\b",
-    # 名字后面隔着几个分隔符就是值：auth_token: …、ct0=…、'auth_token', '…'、cookie 文件里的制表符、--auth-token …
-    "X 登录 Cookie": r"(?i)(?:auth[-_]?token|ct0)[\s:=,\"'\[\]()]{1,8}[0-9a-f]{32,}",
+    # 两种写法并存。前一种：冒号或等号，两边空格多少都算（对齐用的长空格）。后一种：隔着几个别的分隔符——
+    # 'auth_token', '…'、auth_token=['…']、cookie 文件里的制表符、--auth-token …
+    "X 登录 Cookie": r"(?i)(?:auth[-_]?token|ct0)(?:[\"']?\s*[:=]\s*[\"']?|[\s:=,\"'\[\]()]{1,8})[0-9a-f]{32,}",
     # 0x 开头的不算：那是链上的签名（130 位）或调用数据
     "疑似 X ct0（96 位以上十六进制）": r"(?<![0-9a-fA-F])(?<!0[xX])[0-9a-f]{96,}(?![0-9a-fA-F])",
     "本机路径": r"(?<![\w.~-])/(?:home/[a-z]|Users/[A-Za-z]|data\d+/|tmp/claude-)|\b[A-Za-z]:\\\\?(?:Github|Users)",
