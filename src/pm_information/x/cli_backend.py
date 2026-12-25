@@ -120,7 +120,7 @@ class BackendUnavailable(NetworkError):
 
 
 class BackendNotReady(BackendUnavailable):
-    """工具自己还没准备好：opencli 的浏览器扩展没连上、适配器没加载、配置不对。与账号和对方无关。
+    """工具自己还没准备好：opencli 的浏览器扩展没连上（或中途断开）、适配器没加载、配置不对。与账号和对方无关。
     首选工具这样时照样立刻停；检索时换过来的另一个工具这样时，只当作它也搜不了（见 search.gather_cli）。"""
     brief = "浏览器扩展没连上或适配器没加载"
 
@@ -419,6 +419,16 @@ OC_CODES = frozenset({"ADAPTER_LOAD", "ARGUMENT", "AUTH_REQUIRED", "BROWSER_CONN
                       "FETCH_ERROR", "LOGIN_WALL", "SELECTOR", "SESSION_BUSY", "TIMEOUT", "UNKNOWN"})
 _OC_CODE = re.compile(r"^error:[ ]*\n[ ]{2}code:[ ]*([A-Z_]{1,40})[ ]*$", re.M)      # 消息里的文字至少缩进 4 格，冒充不了
 _OC_MESSAGE = re.compile(r"^[ ]{2}message:(.*?)(?=^[ ]{0,2}\S|\Z)", re.M | re.S)
+# 只说明“出错了”、没说明是哪一种的代码（没见过的代码也算）：还要看一眼消息。浏览器、守护进程和网页里抛出来的错误都是 UNKNOWN，
+# 预先打开 x.com 失败、读长文出错是 COMMAND_EXEC。下面三组说法取自 1.8.6 的 browser/errors、daemon、浏览器扩展和 twitter 的各个适配器。
+OC_UNSORTED = ("", "UNKNOWN", "COMMAND_EXEC", "FETCH_ERROR")
+_OC_CUT_OFF = re.compile(                                  # 扩展、守护进程或标签页中途没了（多数是 opencli 自己已经再试过一次的）
+    r"extension (?:dis|not )connected|browser connection dropped|connection to the daemon was lost|daemon (?:shut|command failed)"
+    r"|extension or browser restarted|browser profile .*connected|max attempts exhausted|cdp connection"
+    r"|attach failed|detached while|debugger is not attached|no (?:tab|window) with id|tab \S+ no longer exists")
+_OC_WEB_PAGE = re.compile(                                 # 要的是数据，收到的是网页：登录页、限流页或风控页（YAML 里单引号会写成两个）
+    r"unexpected token '{0,2}<|<!doctype|you may be logged out or the request was blocked")
+_OC_NO_ANSWER = re.compile(r"timed? ?out|deadline exhausted|econnre|enotfound|network error|failed to fetch")
 
 
 def _opencli_envelope(stderr: str) -> tuple[str, str]:
@@ -438,20 +448,21 @@ def _opencli_failure(sub: str, done: Completed) -> Exception | None:
     code, message = _opencli_envelope(done.stderr)
     m = re.search(r"\bhttp (\d{3})\b", message)
     http = m.group(1) if m else ""
+    said = re.sub(r"@\w+", "", message) if code in OC_UNSORTED and not http else ""       # 账号名里碰巧有 timeout 不算
     seen = "，".join([f"退出码 {done.returncode}", *filter(None, [code, http and f"HTTP {http}"])])
     if code == "EMPTY_RESULT" and done.returncode == 66 and sub in ("search", "tweets"):
         return None
-    if done.returncode in (69, 78) or code in ("BROWSER_CONNECT", "ADAPTER_LOAD", "CONFIG"):
+    if done.returncode in (69, 78) or code in ("BROWSER_CONNECT", "ADAPTER_LOAD", "CONFIG") or _OC_CUT_OFF.search(said):
         return BackendNotReady(f"opencli 现在用不了（{seen}），已停止：{BackendNotReady.brief}，先运行 pm-info doctor")
     if http == "429" or re.search(r"rate.?limit exceeded|too many requests", message):
         return BackendUnavailable(f"opencli {sub} 被限流了，已停止（不重试、不换工具）。{seen}")
-    if code == "LOGIN_WALL":
+    if code == "LOGIN_WALL" or _OC_WEB_PAGE.search(said):
         return BackendUnavailable(f"opencli {sub} 遇到了登录墙、限流或风控页面，已停止（不重试、不换工具）。"
                                   f"在浏览器里打开 x.com 看一眼，或过一段时间再试（{seen}）")
     if code == "AUTH_REQUIRED" or http in ("401", "403"):
         return BackendNotLoggedIn(f"opencli 没有登录或会话已失效（{seen}）：请在浏览器里重新登录 x.com")
-    if done.returncode == 75 or code in ("TIMEOUT", "SESSION_BUSY") or http.startswith("5"):
-        return BackendUnavailable(f"opencli {sub} 超时、浏览器会话被占用或对方服务端出错，已停止（{seen}）")
+    if done.returncode == 75 or code in ("TIMEOUT", "SESSION_BUSY") or http.startswith("5") or _OC_NO_ANSWER.search(said):
+        return BackendUnavailable(f"opencli {sub} 超时、连不上、浏览器会话被占用或对方服务端出错，已停止（{seen}）")
     if sub == "article" and re.search(r"has no article content|article not found", message):
         return PostMissing("not_found", "opencli 报告没有这篇长文")
     if http == "404":

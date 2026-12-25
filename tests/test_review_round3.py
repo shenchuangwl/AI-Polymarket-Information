@@ -1025,14 +1025,123 @@ def outcome(sub: str, done):
     ("article", X.oc_err("COMMAND_EXEC", "Article not found"), cb.PostMissing),
     ("thread", X.oc_err("EMPTY_RESULT", "twitter thread returned no data"), cb.BackendError),   # 读单条：66 的含义不清楚，不猜
     ("search", X.oc_http(400), cb.BackendError),
+    ("search", X.oc_err("FETCH_ERROR", "HTTP 400 Bad Request from https://x.com/i/api/graphql?timeout=30"), cb.BackendError),    # 有状态码就只看状态码
     ("tweets", X.oc_err("COMMAND_EXEC", "Could not resolve @sample_user"), cb.BackendError),
-    ("search", X.oc_err("UNKNOWN", "Extension disconnected"), cb.BackendError),
+    ("search", X.oc_err("UNKNOWN", "Extension disconnected"), cb.BackendNotReady),                          # 扩展中途断开：和没连上一样
     ("search", X.oc_err("BRAND_NEW_CODE", "whatever"), cb.BackendError),
     ("search", X.Completed(66, "", "no envelope at all\n"), cb.BackendError),     # 只有退出码、没有代码：不当成 0 条
 ])
 def test_real_opencli_errors_are_told_apart(sub, done, expected):
     got = outcome(sub, done)
     assert got == expected if isinstance(expected, list) else type(got) is expected, (got, done.stderr)
+
+
+# OpenCLI 自己没有归类的错误，代码只有 UNKNOWN（浏览器、守护进程、网页里抛出来的）或 COMMAND_EXEC（预先打开 x.com 失败、读长文出错）。
+# 下面是 1.8.6 源码里的原话；网页里抛出来的带着几行调用栈。
+IN_PAGE = "\n    at eval (<anonymous>:12:30)\n    at async <anonymous>:3:5"
+OPENING = "Pre-navigation to https://x.com failed: "
+NO_ANSWER = {
+    "页面被弹窗卡住": ("UNKNOWN", "CDP command Runtime.evaluate timed out after 60s — the page may be blocked by a native dialog "
+                       "(alert/confirm/print)"),
+    "等命令超时": ("UNKNOWN", "Browser command timed out client-side; the page may still have applied it."),
+    "重试把时间用完": ("UNKNOWN", "Browser command deadline exhausted across transport retries."),
+    "守护进程连不上": ("UNKNOWN", "connect ECONNREFUSED 127.0.0.1:19825"),
+    "域名解析不了": ("UNKNOWN", "getaddrinfo ENOTFOUND x.com"),
+    "回应收到一半断了": ("UNKNOWN", "TypeError: network error" + IN_PAGE),
+    "网页里的请求发不出去": ("UNKNOWN", "TypeError: Failed to fetch" + IN_PAGE),
+    "读长文的请求发不出去": ("COMMAND_EXEC", "Twitter article request failed: Failed to fetch"),
+    "打开网页时被弹窗卡住": ("COMMAND_EXEC", OPENING + "CDP command Runtime.evaluate timed out after 60s — the page may be blocked by a "
+                             "native dialog (alert/confirm/print)"),
+    "打开网页超时": ("COMMAND_EXEC", OPENING + "Browser navigate command timed out after 120s; it may still complete in the browser."),
+    "没见过的代码": ("BROWSER_COMMAND", "Browser exec command timed out after 60s; it may still complete in the browser."),
+    "网页请求失败": ("FETCH_ERROR", "Browser fetch failed for https://x.com/i/api/graphql: Failed to fetch"),
+}
+A_WEB_PAGE = {                                             # 要的是数据，收到的是网页：登录页、限流页或风控页
+    "登录页": ("UNKNOWN", "SyntaxError: Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON" + IN_PAGE),
+    "没有 doctype 的网页": ("UNKNOWN", "SyntaxError: Unexpected token '<', \"<html><hea\"... is not valid JSON"),   # YAML 里单引号写成两个
+    "旧版浏览器的说法": ("UNKNOWN", "SyntaxError: Unexpected token < in JSON at position 0"),
+    "读长文时": ("COMMAND_EXEC", "Twitter API response was not valid JSON (You may be logged out or the request was blocked)"),
+    "没见过的代码": ("BAD_BODY", "Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON"),
+}
+CUT_OFF = {                                                # 扩展、守护进程或标签页中途没了
+    "旧说法": ("UNKNOWN", "Extension disconnected"),
+    "命令发出去之后扩展断开": ("UNKNOWN", "Browser connection dropped after the exec command was dispatched; it may have completed."),
+    "扩展没连上": ("UNKNOWN", "Extension not connected. Please install the opencli Browser Bridge extension."),
+    "扩展或浏览器重启": ("UNKNOWN", "Command was interrupted mid-execution (extension or browser restarted); it may or may not have applied."),
+    "守护进程中途没了": ("UNKNOWN", "Connection to the daemon was lost mid-command; it may have already been applied."),
+    "守护进程在关闭": ("UNKNOWN", "Daemon shutting down before the command completed."),
+    "守护进程没说原因": ("UNKNOWN", "Daemon command failed"),
+    "重试次数用完": ("UNKNOWN", "sendCommand: max attempts exhausted"),
+    "浏览器用户断开": ("UNKNOWN", 'Browser profile "work" disconnected before command dispatch'),
+    "调试器接不上": ("UNKNOWN", "attach failed: Another debugger is already attached to the tab with id: 123."),
+    "调试器掉了": ("UNKNOWN", "Debugger is not attached to the tab with id: 123."),
+    "调试连接断了": ("UNKNOWN", "CDP connection closed"),
+    "用户取消了调试": ("UNKNOWN", "Detached while handling command."),
+    "标签页没了": ("UNKNOWN", "Tab 123 no longer exists"),
+    "标签页编号失效": ("UNKNOWN", "No tab with id: 123."),
+    "窗口编号失效": ("UNKNOWN", "No window with id: 45."),
+    "打开网页时扩展断开": ("COMMAND_EXEC", OPENING + "Extension disconnected"),
+    "没见过的代码": ("BROWSER_COMMAND", "Browser connection dropped after the exec command was dispatched; it may have completed."),
+}
+UNSORTED = [pytest.param(*sample, kind, word, id=f"{name}-{what}") for what, samples, kind, word in (
+    ("超时或连不上", NO_ANSWER, cb.BackendUnavailable, "超时、连不上"), ("网页", A_WEB_PAGE, cb.BackendUnavailable, "登录墙"),
+    ("断开", CUT_OFF, cb.BackendNotReady, "浏览器扩展没连上")) for name, sample in samples.items()]
+
+
+@pytest.mark.parametrize("code,message,kind,word", UNSORTED)
+def test_errors_opencli_did_not_sort_itself_are_sorted_by_their_message(code, message, kind, word):
+    """以前一律当成“只是这一个检索词失败”：浏览器已经用不了，或者 X 已经在给登录页，还用登录账号把剩下的调用做完。"""
+    for sub in ("search", "tweets", "thread", "article"):
+        got = outcome(sub, X.oc_err(code, message))
+        assert type(got) is kind and "已停止" in str(got) and word in str(got), got
+
+
+@pytest.mark.parametrize("code,message,kind,word", UNSORTED)
+@pytest.mark.parametrize("command", [
+    ["x", "search", "--source", "cli", "--query", "a", "--query", "b", "--query", "c"],
+    ["x", "collect", "--query", "a", "--query", "b", "--account", "acct_a", "--account", "acct_b"],
+    ["x", "save", URL, "--adapter", "cli"]], ids=["search", "collect", "save"])
+def test_the_tool_is_not_started_again_after_such_an_error(tmp_path, capsys, command, code, message, kind, word):
+    """README：“遇到限流、登录墙、超时立刻停”，这是为了保护登录账号。以前 x search 有几个检索词就启动几次，x collect 还要再读完账号，
+    x save 是退出码 4“工具出错”。"""
+    done = X.oc_err(code, message)
+    tools = X.FakeTools(installed=("opencli",))
+    for sub in ("search", "tweets", "thread", "article"):
+        tools.on("opencli", sub, done)
+    got, out = R2.run(command, tmp_path, capsys, tools, cfg='[x.cli]\nbackend = "opencli"\n')
+    assert got == 3 and len(tools.calls) == 1 and word in out.err, (tools.subs(), out.err)
+
+
+def test_what_was_found_before_the_browser_went_away_is_kept(tmp_path, capsys):
+    tools = opencli(X.out([R2.recent(PID)]), X.oc_err(*CUT_OFF["命令发出去之后扩展断开"]))
+    code, out = R2.run(["x", "collect", "--query", "a", "--query", "b", "--query", "c", "--account", "acct_a"], tmp_path, capsys, tools)
+    assert code == 3 and tools.subs() == [("opencli", "search")] * 2
+    digest = R2.load(tmp_path, "digest.json")
+    assert [e["post_id"] for e in digest["items"]] == [PID] and "已停止" in digest["aborted"]
+
+
+@pytest.mark.parametrize("message", [
+    "Could not resolve @timeout", "Could not resolve @econnreset", "Could not resolve article 1900000000000000101 to a tweet ID.",
+    "TypeError: Cannot read properties of undefined (reading 'instructions')" + IN_PAGE, "Inspected target navigated or closed",
+    "Twitter API response tweet result was malformed"])
+@pytest.mark.parametrize("code", ["UNKNOWN", "COMMAND_EXEC"])
+def test_other_unsorted_errors_only_fail_that_one_call(tmp_path, capsys, code, message):
+    """对照：账号不存在、返回的内容变了样，说的只是这一次；账号名里碰巧有 timeout 也不算超时。其余的检索词照常做。"""
+    failed = X.oc_err(code, message)
+    assert type(outcome("search", failed)) is cb.BackendError and type(outcome("tweets", failed)) is cb.BackendError
+    tools = opencli(failed, X.out([X.oc_post(PID, HIT)]))
+    got, out = R2.run(["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--query", "polymarket btc"], tmp_path, capsys, tools)
+    assert got == 4 and len(tools.calls) == 2 and "命中关键词 1 条" in out.out, out.err
+
+
+@pytest.mark.parametrize("code,message,kind,word", UNSORTED)
+def test_the_message_is_only_used_for_sorting(code, message, kind, word):
+    """消息里可能有链接、账号名和本机路径：只用来分类，一个字也不带出去。"""
+    private = f"{message} (my_private_handle, /srv/fake-home/x.js)"
+    text = str(outcome("search", X.oc_err(code, private, "ask my_private_handle for help")))
+    assert text.startswith("opencli ") and "my_private_handle" not in text and "fake-home" not in text
+    for piece in ("Runtime", "Pre-navigation", "x.com failed", "ECONN", "fetch", "DOCTYPE", "dispatched", "daemon", "work", "BROWSER_COMMAND"):
+        assert piece not in text, text
 
 
 def test_nothing_from_the_opencli_error_text_is_passed_on():
@@ -1106,6 +1215,7 @@ def two_tools(first: str, second=None, text: str = HIT) -> X.FakeTools:
     ("opencli", NOT_LOGGED_IN, "没有登录"),                                        # Cookie 失效
     ("twitter-cli", X.oc_not_logged_in(), "没有登录"),
     ("twitter-cli", X.oc_no_extension(), "浏览器扩展没连上"),                        # 例如夜里的 cron：浏览器没开
+    ("twitter-cli", X.oc_err(*CUT_OFF["命令发出去之后扩展断开"]), "浏览器扩展没连上"),
     ("twitter-cli", X.oc_err("ADAPTER_LOAD", "Failed to load adapter module"), "适配器没加载"),
     ("twitter-cli", X.Completed(78, "", "OpenCLI requires Node.js >= 20.0.0.\n"), "适配器没加载"),
     ("twitter-cli", X.Completed(127, "", "/usr/bin/env: 'node': No such file or directory\n"), "启动不了"),      # cron 的 PATH 里没有 node
@@ -1140,6 +1250,7 @@ def test_a_second_tool_that_cannot_be_used_counts_as_unable_to_search(tmp_path, 
 @pytest.mark.parametrize("first,second,code,word", [
     ("twitter-cli", X.oc_http(429), 3, "限流"), ("twitter-cli", X.timeout_error(), 3, "没有返回"),
     ("twitter-cli", LOGIN_WALL, 3, "登录墙"), ("twitter-cli", X.oc_http(503), 3, "服务端"),
+    ("twitter-cli", X.oc_err(*A_WEB_PAGE["登录页"]), 3, "登录墙"), ("twitter-cli", X.oc_err(*NO_ANSWER["页面被弹窗卡住"]), 3, "超时"),
     ("opencli", X.tw_err("rate_limited", "Too Many Requests"), 3, "限流"),
     ("opencli", X.tw_err("api_error", "Your account is suspended and is not permitted to access this feature"), 2, "封禁"),
 ])
@@ -1248,6 +1359,14 @@ def test_readme_says_what_happens_when_the_second_tool_cannot_be_used():
         assert phrase in part, phrase
     table = README.split("**OpenCLI 出错时。**")[1].split("**已知限制")[0]
     assert "换过来的" in table                               # 对照表里“立刻停”的两行，对换过来的工具不成立
+
+
+def test_readme_lists_the_unsorted_errors_that_stop_the_run():
+    table = README.split("**OpenCLI 出错时。**")[1].split("**已知限制")[0]
+    stops = [row for row in table.splitlines() if row.startswith("|") and "立刻停" in row and "`UNKNOWN`" in row and "`COMMAND_EXEC`" in row]
+    assert len(stops) == 3, table                          # 断开、网页、超时或连不上，各在一行
+    for phrase in ("中途断开", "Unexpected token '<'", "Failed to fetch", "只用来分类"):
+        assert phrase in table, phrase
 
 
 def test_a_plain_link_post_gets_no_false_tool_error(tmp_path, capsys):
