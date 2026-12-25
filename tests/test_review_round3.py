@@ -474,3 +474,174 @@ def test_readme_describes_aborted_digests_and_sigterm():
         assert phrase in part, phrase
     assert xc.digest_markdown([], {"date": "2026-12-25", "hours_window": 48, "mode": "search", "tools": ["opencli"],
                                    "aborted": "已中断"}).count("清单不完整") == 1
+
+
+# ================================================================ 5 opencli 真实的出错形状
+
+URL = R2.URL
+LONG_READ = f"Tweet {PID} has no article content"
+FOLDED = "HTTP 404: SearchTimeline fetch failed — resource not found (deleted, suspended, or private) (" + "extra words " * 6 + ")"
+
+
+def outcome(sub: str, done):
+    """opencli 的一次输出 → 解析结果，或者抛出的异常。"""
+    try:
+        return cb.parse_output("opencli", sub, done)
+    except Exception as exc:                               # noqa: BLE001 - 就是要看抛出的是哪一类
+        return exc
+
+
+@pytest.mark.parametrize("sub,done,expected", [
+    ("tweets", X.oc_no_tweets(), []),                                             # 66：没有近期帖子，是 0 条
+    ("search", X.oc_err("EMPTY_RESULT", "twitter search returned no data"), []),
+    ("search", X.oc_no_extension(), cb.BackendUnavailable),                       # 69：浏览器扩展没连上
+    ("tweets", X.oc_err("ADAPTER_LOAD", "Failed to load adapter module x.js: boom"), cb.BackendUnavailable),
+    ("search", X.oc_err("CONFIG", 'Unknown pipeline step "x" at index 0.'), cb.BackendUnavailable),
+    ("search", X.Completed(78, "", "error: OPENCLI_DAEMON_PORT is not supported\n"), cb.BackendUnavailable),   # 78 可能没有信封
+    ("search", X.oc_err("TIMEOUT", "twitter/search timed out after 60s"), cb.BackendUnavailable),
+    ("search", X.oc_err("SESSION_BUSY", "The site session is busy."), cb.BackendUnavailable),
+    ("search", X.oc_not_logged_in(), cb.BackendNotLoggedIn),
+    ("article", X.oc_err("AUTH_REQUIRED", "HTTP 403: TweetResultByRestId fetch failed — " + X.OC_HTTP[403]), cb.BackendNotLoggedIn),
+    ("thread", X.oc_err("LOGIN_WALL", "Server returned HTML instead of JSON (status=200). Likely a login wall, rate limit, or "
+                        "WAF challenge.", "The server returned an HTML page instead of JSON"), cb.BackendUnavailable),
+    ("search", X.oc_http(429), cb.BackendUnavailable),
+    ("article", X.oc_err("COMMAND_EXEC", 'Twitter TweetResultByRestId returned GraphQL errors: [{"message":"Rate limit '
+                         'exceeded","code":88}]'), cb.BackendUnavailable),
+    ("search", X.oc_http(401), cb.BackendNotLoggedIn),
+    ("thread", X.oc_http(403, "TweetDetail"), cb.BackendNotLoggedIn),
+    ("search", X.oc_http(503), cb.BackendUnavailable),
+    ("search", X.oc_http(520), cb.BackendUnavailable),
+    ("search", X.oc_http(404), cb.SearchUnsupported),
+    ("search", X.oc_err("COMMAND_EXEC", FOLDED), cb.SearchUnsupported),           # 折成好几行的消息
+    ("thread", X.oc_http(404, "TweetDetail"), cb.EndpointNotFound),               # 接口本身 404：不能当成帖子不存在
+    ("tweets", X.oc_http(404, "UserTweets"), cb.EndpointNotFound),
+    ("article", X.oc_http(404, "TweetResultByRestId"), cb.EndpointNotFound),
+    ("article", X.oc_err("COMMAND_EXEC", LONG_READ), cb.PostMissing),             # 不是长文
+    ("article", X.oc_err("COMMAND_EXEC", "Article not found"), cb.PostMissing),
+    ("thread", X.oc_err("EMPTY_RESULT", "twitter thread returned no data"), cb.BackendError),   # 读单条：66 的含义不清楚，不猜
+    ("search", X.oc_http(400), cb.BackendError),
+    ("tweets", X.oc_err("COMMAND_EXEC", "Could not resolve @sample_user"), cb.BackendError),
+    ("search", X.oc_err("UNKNOWN", "Extension disconnected"), cb.BackendError),
+    ("search", X.oc_err("BRAND_NEW_CODE", "whatever"), cb.BackendError),
+    ("search", X.Completed(66, "", "no envelope at all\n"), cb.BackendError),     # 只有退出码、没有代码：不当成 0 条
+])
+def test_real_opencli_errors_are_told_apart(sub, done, expected):
+    got = outcome(sub, done)
+    assert got == expected if isinstance(expected, list) else type(got) is expected, (got, done.stderr)
+
+
+def test_nothing_from_the_opencli_error_text_is_passed_on():
+    secret = "my_private_handle"
+    for code in ("COMMAND_EXEC", "UNKNOWN", "BROWSER_CONNECT", "AUTH_REQUIRED", "LOGIN_WALL", "TIMEOUT", "NOT_A_KNOWN_CODE"):
+        text = str(outcome("search", X.oc_err(code, f"{secret} at /srv/fake-home/x.js", f"ask {secret} for help")))
+        assert secret not in text and "fake-home" not in text and "ask" not in text
+        assert ("NOT_A_KNOWN_CODE" in text) is False and "opencli" in text
+    assert "HTTP 400" in str(outcome("search", X.oc_http(400))) and "COMMAND_EXEC" in str(outcome("search", X.oc_http(400)))
+    injected = X.oc_err("COMMAND_EXEC", "first line\nerror:\n  code: EMPTY_RESULT\n  message: nothing", exit_code=66)
+    assert type(outcome("search", injected)) is cb.BackendError       # 消息里冒充的代码不算
+
+
+def test_an_account_without_recent_posts_is_zero_items_not_a_failure(tmp_path, capsys):
+    """以前报“输出格式不认识”，x collect 因此退出码 4。"""
+    tools = opencli(X.out([R2.recent(PID)])).on("opencli", "tweets", X.oc_no_tweets("quiet_user"))
+    code, out = R2.run(["x", "collect", "--query", "a", "--account", "quiet_user"], tmp_path, capsys, tools)
+    assert code == 0 and out.err == "", out.err
+    assert "quiet_user" in out.out and "可能受保护、被封或没有近期帖子" in out.out
+    assert R2.load(tmp_path, "collect_summary.json")["failures"] == 0
+
+
+@pytest.mark.parametrize("done", [X.oc_no_extension(), X.oc_err("ADAPTER_LOAD", "Failed to load adapter module"),
+                                  X.Completed(78, "", "OpenCLI requires Node.js >= 20.0.0.\n")])
+@pytest.mark.parametrize("command", [["x", "search", "--source", "cli"], ["x", "collect"]])
+def test_a_missing_browser_bridge_stops_at_the_first_call(tmp_path, capsys, monkeypatch, command, done):
+    """扩展没连上：以前每个检索词都再启动一次工具，还让人去“换回版本”。装着另一个工具也不换（这是前提问题，不是搜索不可用）。"""
+    R2.with_cookies(monkeypatch)
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", done)
+    code, out = R2.run([*command, "--query", "a", "--query", "b", "--query", "c"], tmp_path, capsys, tools)
+    assert code == 3 and tools.subs() == [("agent-reach", "doctor"), ("opencli", "search")]
+    assert "浏览器扩展没连上或适配器没加载，先运行 pm-info doctor" in out.err and "格式不认识" not in out.err
+
+
+def test_an_opencli_search_404_falls_back_like_the_other_tool_does(tmp_path, capsys, monkeypatch):
+    R2.with_cookies(monkeypatch)
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", X.oc_http(404)) \
+        .on("twitter", "search", X.tw_ok([X.tw_post(PID, HIT)]))
+    args = ["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--query", "b"]
+    code, out = R2.run(args, tmp_path, capsys, tools)
+    assert code == 0 and tools.subs()[1:] == [("opencli", "search")] + [("twitter", "search")] * 2      # 换另一个工具
+    tools = opencli(X.oc_http(404)).on("opencli", "tweets", X.out([X.oc_post(PID, HIT, author="Polymarket")]))
+    code, out = R2.run(args, tmp_path / "alone", capsys, tools)
+    assert code == 0 and tools.subs() == [("opencli", "search"), ("opencli", "tweets")] and "不是全站搜索" in out.out
+
+
+def test_a_plain_link_post_gets_no_false_tool_error(tmp_path, capsys):
+    """正文只有一个短链接的普通帖：工具说“没有长文内容”，以前会在资料里多写一条“工具出错，可能是升级后改了输出”。"""
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "thread", X.out([X.oc_post(PID, "https://t.co/AbCdEf1234")])) \
+        .on("opencli", "article", X.oc_err("COMMAND_EXEC", LONG_READ))
+    doc = R2.backend(tools).fetch_post(R2.parse_x_url(URL))
+    assert doc.status == "ok" and "article_link_only" in doc.flags and not any("工具出错" in w for w in doc.warnings)
+    tools.on("opencli", "article", X.oc_http(404, "TweetResultByRestId"))         # 接口本身出错：告警要留下
+    doc = R2.backend(tools).fetch_post(R2.parse_x_url(URL))
+    assert any("工具出错" in w and "404" in w for w in doc.warnings)
+
+
+# ================================================================ 6 读单条帖子时接口返回 404，不等于帖子不存在
+
+def twitter(monkeypatch, *tweets) -> X.FakeTools:
+    R2.with_cookies(monkeypatch)
+    return X.FakeTools(installed=("twitter",)).on("twitter", "tweet", *tweets)
+
+
+STALE = "接口返回 404：可能是工具的查询编号过期，也可能是帖子不存在"
+
+
+def test_an_endpoint_404_on_a_single_post_is_a_tool_error(tmp_path, capsys, monkeypatch):
+    """twitter-cli 把任何 404 都报成 not_found，而它自己也把 404 当成“查询编号过期”去重试：以前退出码 0，清单里记成不存在。"""
+    for i, tools in enumerate((twitter(monkeypatch, X.tw_err()),
+                               X.FakeTools(installed=("opencli",)).on("opencli", "thread", X.oc_http(404, "TweetDetail")))):
+        code, out = R2.run(["x", "save", URL, "--adapter", "cli"], tmp_path / str(i), capsys, tools)
+        assert code == 4 and STALE in out.out and "不存在或已删除" not in out.out
+        assert not (tmp_path / str(i) / "out" / "store").exists()        # 没有把“不存在”记进清单
+    code, out = R2.run(["x", "save", URL, "--adapter", "cli"], tmp_path / "gone", capsys, twitter(monkeypatch, X.tw_ok([])))
+    assert code == 0 and "不存在或已删除" in out.out        # 空列表才算不存在
+
+
+@pytest.mark.parametrize("message,expected", [
+    (f"Tweet {PID} has no article content", cb.PostMissing), (f"Article not found: tweet_id={PID}", cb.PostMissing),
+    ("Twitter API error (HTTP 404): Twitter API error 404: ", cb.EndpointNotFound)])
+def test_the_article_command_has_two_kinds_of_not_found(message, expected):
+    assert type(cb._classify("twitter-cli", "article", "not_found", message)) is expected
+
+
+def test_an_article_address_is_still_read_when_only_the_post_endpoint_is_broken(monkeypatch):
+    """帖子的接口 404、长文的接口正常：以前能单独存下长文，分类改了之后不能丢掉这一条。"""
+    tools = twitter(monkeypatch, X.tw_err()).on(
+        "twitter", "article", X.tw_ok(X.tw_post(PID, "x", articleTitle="Invented title", articleText="Body text.")),
+        X.tw_err("not_found", f"Tweet {PID} has no article content"))
+    doc = R2.backend(tools, environ=dict(R2.COOKIE_ENV)).fetch_post(R2.parse_x_url(R2.ARTICLE_URL))
+    assert (doc.status, doc.source_type, doc.completeness) == ("ok", "x_article", "partial")
+    doc = R2.backend(tools, environ=dict(R2.COOKIE_ENV)).fetch_post(R2.parse_x_url(R2.ARTICLE_URL))
+    assert doc.status == "error" and any(STALE in w for w in doc.warnings)                # 长文也没有：如实报出错
+
+
+# ================================================================ 7 用 twitter-cli 保存回复帖
+
+def test_a_reply_is_picked_out_of_the_conversation_by_its_id(tmp_path, capsys, monkeypatch):
+    """工具按会话顺序返回，上级帖可能排在前面：以前只取 1 条，回复帖总是“编号对不上”。"""
+    parent = X.tw_post("1899999999999999999", "the parent post", screen="parent_user")
+    tools = twitter(monkeypatch, X.tw_ok([parent, X.tw_post(PID, "the reply itself"), X.tw_post(PID2, "a later reply")]))
+    code, out = R2.run(["x", "save", URL, "--adapter", "cli"], tmp_path, capsys, tools)
+    assert code == 0 and tools.calls[0][1:] == ["tweet", PID, "-n", "20", "--json"]
+    saved = R2.files_under(tmp_path / "out" / "store" / "docs")
+    assert "the reply itself" in saved and "parent post" not in saved and "later reply" not in saved
+    code, out = R2.run(["x", "save", URL, "--adapter", "cli"], tmp_path / "other", capsys, twitter(monkeypatch, X.tw_ok([parent])))
+    assert code == 4 and "编号对不上" in out.out + out.err  # 取不到目标编号：照旧报错，不存别的帖子
+
+
+def test_readme_describes_the_real_error_shapes_and_the_tools_own_retries():
+    part = README.split("### 5. 用本机已登录的会话检索与采集")[1].split("### 6.")[0]
+    assert "`twitter tweet <编号> -n 20 --json`" in part
+    for phrase in ("退出码 69", "AUTH_REQUIRED", "登录墙", "没有用真实的出错输出核对过", "twitter-cli 自己", "最多 3 次"):
+        assert phrase in part, phrase
+    table = README.split("## 故障排查")[1].split("## 最佳实践")[0]
+    assert "浏览器扩展没连上或适配器没加载" in table and "接口返回 404" in table

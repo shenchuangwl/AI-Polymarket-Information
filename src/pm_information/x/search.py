@@ -265,6 +265,10 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
     """
     from .cli_backend import BackendError, SearchUnsupported
     say = notify or (lambda _msg: None)
+
+    def note_if_empty(account: str, got: list) -> None:    # 0 条是正常结果，但要说一声：看不到和没发帖，工具分不出来
+        if not got:
+            say(f"账号 {account}：没有取回帖子（账号可能受保护、被封或没有近期帖子）")
     order = backend.order()
     tools = list(order)
     pending = list(queries)
@@ -315,6 +319,7 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
                 into.failures.append(f"账号 {account}：{exc}")
                 continue
             keep(tool, got)
+            note_if_empty(account, got)
             into.fallback_accounts += 1
             if not is_named:                               # 点名的账号顶替的不是搜索结果：不进“要命中检索词才留下”的名单
                 into.fallback_ids |= {i.doc.doc_id for i in got}
@@ -330,6 +335,7 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
             into.failures.append(f"账号 {account}：{exc}")
             continue
         keep(order[0], got)
+        note_if_empty(account, got)
     return into
 
 

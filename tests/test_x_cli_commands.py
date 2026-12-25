@@ -144,8 +144,7 @@ def test_not_logged_in_is_exit_2(tmp_path, capsys):
     tools = X.FakeTools(installed=("twitter",))                                      # 没有 cookie：一次进程都不启动
     code, out = run(["x", "search", "--timeframe", "5m", "--source", "cli"], tmp_path, tools, capsys)
     assert code == 2 and "TWITTER_AUTH_TOKEN" in out.err and tools.calls == []
-    tools = X.FakeTools(installed=("opencli",)).on(
-        "opencli", "search", X.Completed(1, "Error: not logged in. Please log in to x.com in your browser.\n", ""))
+    tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.oc_not_logged_in())
     code, out = run(["x", "search", "--timeframe", "5m", "--source", "cli"], tmp_path, tools, capsys)
     assert code == 2 and "登录" in out.err and len(tools.calls) == 1
 
@@ -153,10 +152,7 @@ def test_not_logged_in_is_exit_2(tmp_path, capsys):
 def test_rate_limit_stops_the_run_and_keeps_what_was_fetched(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("TWITTER_AUTH_TOKEN", FAKE_AUTH)
     monkeypatch.setenv("TWITTER_CT0", FAKE_CT0)
-    tools = X.FakeTools().on("opencli", "search", X.out([X.oc_post(PID, HIT)]),
-                             X.Completed(1, json.dumps({"ok": False, "error": {"code": "rate_limited",
-                                                                             "message": "HTTP 429 Too Many Requests"}}), ""),
-                             X.out([X.oc_post(PID3, HIT)]))
+    tools = X.FakeTools().on("opencli", "search", X.out([X.oc_post(PID, HIT)]), X.oc_http(429), X.out([X.oc_post(PID3, HIT)]))
     cfg = '[x.cli]\nbackend = "auto"\n'
     tools.on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("twitter", "search", X.tw_ok([X.tw_post(PID2, HIT)]))
     code, out = run(["x", "search", "--timeframe", "5m", "--source", "cli"], tmp_path, tools, capsys, cfg=cfg)
@@ -299,7 +295,7 @@ def test_save_one_post_through_each_tool(tmp_path, capsys, monkeypatch):
         "twitter", "tweet", X.tw_ok([X.tw_post(PID, "The full text of the post.", likes=1,
                                                media=[{"type": "video", "url": X.VIDEO, "width": 1, "height": 1}])]))
     code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path / "tw", tools, capsys)
-    assert code == 0 and "完整度：full（适配器 cli）" in out.out and tools.calls[0][1:] == ["tweet", PID, "-n", "1", "--json"]
+    assert code == 0 and "完整度：full（适配器 cli）" in out.out and tools.calls[0][1:] == ["tweet", PID, "-n", "20", "--json"]
     tools.on("twitter", "tweet", X.tw_ok([X.tw_post(PID, "The full text of the post.", likes=77777,
                                                     media=[{"type": "video", "url": X.VIDEO, "width": 1, "height": 1}])]))
     code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path / "tw", tools, capsys)
@@ -309,7 +305,7 @@ def test_save_one_post_through_each_tool(tmp_path, capsys, monkeypatch):
 def test_missing_and_protected_posts_are_normal_results(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("TWITTER_AUTH_TOKEN", FAKE_AUTH)
     monkeypatch.setenv("TWITTER_CT0", FAKE_CT0)
-    tools = X.FakeTools(installed=("twitter",)).on("twitter", "tweet", X.tw_err())
+    tools = X.FakeTools(installed=("twitter",)).on("twitter", "tweet", X.tw_ok([]))     # 空列表才算不存在（接口 404 不算）
     code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path, tools, capsys)
     assert code == 0 and "不存在或已删除" in out.out and "清单" in out.out
     tools.on("twitter", "tweet", X.tw_err("api_error", "This account is protected"))
@@ -344,7 +340,7 @@ def test_article_triggers_a_second_call_and_falls_back_to_the_link(tmp_path, cap
     saved = json.loads((tmp_path / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
     assert (saved["source_type"], saved["title"], saved["completeness"]) == ("x_article", "An invented long read", "full")
     assert "order_unverified" in saved["flags"] and [b["type"] for b in saved["blocks"]] == ["paragraph", "paragraph"]
-    tools.on("opencli", "article", X.Completed(1, "", "boom"))
+    tools.on("opencli", "article", X.oc_err("COMMAND_EXEC", "Twitter API response payload was malformed"))
     code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path / "b", tools, capsys)
     assert code == 0 and "完整度：partial" in out.out and "--html" in out.out            # 长文没取到：只存短链接并指路
     monkeypatch.setenv("TWITTER_AUTH_TOKEN", FAKE_AUTH)
@@ -492,7 +488,7 @@ def test_a_post_that_merely_links_to_an_article_stays_a_normal_post(tmp_path, ca
     tools = X.FakeTools(installed=("twitter",)).on(
         "twitter", "tweet", X.tw_ok([X.tw_post(PID, "Worth reading, someone's long piece https://t.co/AbCdEf1234",
                                                urls=[f"https://x.com/other_user/article/{PID2}"])])).on(
-        "twitter", "article", X.tw_err("not_found", "Twitter API error (HTTP 404): not an article"))
+        "twitter", "article", X.tw_err("not_found", f"Tweet {PID} has no article content"))
     code, out = run(["x", "save", URL, "--adapter", "cli"], tmp_path, tools, capsys)
     assert code == 0 and "完整度：full" in out.out and "长文" in out.out            # 读不到长文：照普通帖保存，并说明
     saved = json.loads((tmp_path / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
@@ -516,6 +512,6 @@ def test_an_article_address_always_reads_the_article(tmp_path, capsys):
     assert code == 0 and "完整度：partial" in out.out and "帖子本身" in out.out
     alone = json.loads((tmp_path / "alone" / "out" / "store" / "docs" / f"{PID}.json").read_text(encoding="utf-8"))
     assert alone["source_type"] == "x_article" and alone["title"] == "An invented long read"
-    tools.on("opencli", "article", X.Completed(1, "", "boom"))                        # 两样都没有：照常报“不存在”
+    tools.on("opencli", "article", X.oc_err("COMMAND_EXEC", "Article not found"))      # 两样都没有：照常报“不存在”
     code, out = run(["x", "save", article_url, "--adapter", "cli"], tmp_path / "none", tools, capsys)
     assert code == 0 and "不存在或已删除" in out.out

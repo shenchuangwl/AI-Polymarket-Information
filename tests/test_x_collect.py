@@ -213,7 +213,7 @@ def test_collect_backend_problems_use_the_usual_exit_codes(tmp_path, capsys):
     assert code == 2 and "npm install" in out.err                                       # 没装
     tools = X.FakeTools(installed=("opencli",)).on(
         "opencli", "search", X.out([X.oc_post(pid(1), "Polymarket 5min pair cost", created=X.hours_ago(1))]),
-        X.Completed(1, "", "HTTP 429 rate limit exceeded"))
+        X.oc_http(429))
     code, out = run(["x", "collect", "--timeframe", "5m"], tmp_path, tools, capsys)
     assert code == 3 and "限流" in out.err and len(tools.calls) == 2                    # 遇到限流就停
     assert [e["post_id"] for e in load(tmp_path, "digest.json")["items"]] == [pid(1)]  # 已取回的先写下来

@@ -86,7 +86,7 @@ def test_commands_outside_the_table_cannot_be_built(tool, sub):
     ["twitter", "feed", "-n", "5", "--json"],
     ["twitter", "post", "hello"],
     ["twitter", "search", "x", "-n", "5", "--json", "--delete"],
-    ["twitter", "tweet", "not-a-number", "-n", "1", "--json"],
+    ["twitter", "tweet", "not-a-number", "-n", "20", "--json"],
     ["agent-reach", "check-update"],
     ["agent-reach", "doctor"],
     ["bash", "-c", "true"],
@@ -108,7 +108,7 @@ def test_allowed_commands_have_fixed_shapes():
     assert cb.build_argv("twitter-cli", "search", query="a b", count=0) == ["twitter", "search", "a b", "-n", "1", "--json"]
     assert cb.build_argv("twitter-cli", "user-posts", user="Some_User", count=7) == \
         ["twitter", "user-posts", "Some_User", "-n", "7", "--json"]
-    assert cb.build_argv("twitter-cli", "tweet", post_id=PID) == ["twitter", "tweet", PID, "-n", "1", "--json"]
+    assert cb.build_argv("twitter-cli", "tweet", post_id=PID) == ["twitter", "tweet", PID, "-n", "20", "--json"]
     assert cb.build_argv("twitter-cli", "article", post_id=PID) == ["twitter", "article", PID, "--json"]
     assert cb.build_argv("twitter-cli", "status") == ["twitter", "status", "--json"]
     assert cb.build_argv("agent-reach", "doctor") == ["agent-reach", "doctor", "--json"]
@@ -236,7 +236,7 @@ def test_twitter_cli_timeline_keeps_expanded_links_and_skips_retweets():
 
 @pytest.mark.parametrize("sub,code,message,expected", [
     ("search", "not_found", "Twitter API error (HTTP 404): Twitter API error 404: ", cb.SearchUnsupported),
-    ("tweet", "not_found", "Twitter API error (HTTP 404): Twitter API error 404: ", cb.PostMissing),
+    ("tweet", "not_found", "Twitter API error (HTTP 404): Twitter API error 404: ", cb.EndpointNotFound),   # 接口出错，不是“没有这条”
     ("article", "api_error", "This post is from a protected account", cb.PostMissing),
     ("search", "api_error", "Twitter API error (HTTP 429): Too Many Requests", cb.BackendUnavailable),
     ("search", "rate_limited", "slow down", cb.BackendUnavailable),
@@ -285,6 +285,7 @@ def test_banners_and_colour_codes_are_tolerated_and_empty_lists_mean_zero():
 
 
 def test_login_and_rate_limit_words_in_unreadable_output_are_still_classified():
+    """没有认得的错误代码时的兜底：只凭关键词。OpenCLI 1.8.6 真实的出错形状见 test_review_round3.py。"""
     with pytest.raises(cb.BackendNotLoggedIn):
         cb.parse_output("opencli", "search", cb.Completed(1, "Error: not logged in. Please log in to x.com first.\n", ""))
     with pytest.raises(cb.BackendNotLoggedIn):                               # 标准输出是空的：只用标准错误来分类，不转发它

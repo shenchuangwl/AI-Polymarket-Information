@@ -85,7 +85,7 @@ def test_not_an_article_and_a_tool_error_are_told_apart():
     post = X.tw_post(PID, "Worth reading, a long piece https://t.co/AbCdEf1234",
                      urls=[f"https://x.com/other_user/article/{PID2}"])
     tools = X.FakeTools(installed=("twitter",)).on("twitter", "tweet", X.tw_ok([post])).on(
-        "twitter", "article", X.tw_err("not_found", "Twitter API error (HTTP 404): not an article"))
+        "twitter", "article", X.tw_err("not_found", f"Tweet {PID} has no article content"))
     doc = backend(tools, environ=dict(COOKIE_ENV)).fetch_post(parse_x_url(URL))
     assert doc.completeness == "full" and not any("工具出错" in w for w in doc.warnings)
     tools.on("twitter", "article", X.tw_err("api_error", "--max must be greater than 0"))
@@ -265,17 +265,17 @@ def test_explicit_not_found_is_still_recognised():
     assert type(cb._classify("twitter-cli", "search", "not_found", "")) is cb.SearchUnsupported
     assert type(cb._classify("twitter-cli", "search", "api_error", "Twitter API error (HTTP 404): ")) is cb.SearchUnsupported
     assert type(cb._classify("twitter-cli", "search", "404", "")) is cb.SearchUnsupported
-    for code, message in (("not_found", ""), ("api_error", "Twitter API error (HTTP 404): "), ("api_error", "Tweet not found"),
-                          ("", "This post has been deleted")):
+    for code, message in (("not_found", ""), ("api_error", "Tweet not found"), ("", "This post has been deleted")):
         exc = cb._classify("twitter-cli", "tweet", code, message)
         assert type(exc) is cb.PostMissing and exc.status == "not_found"
+    exc = cb._classify("twitter-cli", "tweet", "api_error", "Twitter API error (HTTP 404): ")
+    assert type(exc) is cb.EndpointNotFound                                      # 第三轮改的口径：接口 404 是工具出错
 
 
 def test_search_error_about_a_missing_browser_does_not_switch_tools(tmp_path, capsys, monkeypatch):
     """opencli 报“找不到浏览器”：这不是“站内搜索返回 404”，不能换工具，也不能改读时间线。"""
     with_cookies(monkeypatch)
-    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on(
-        "opencli", "search", X.Completed(1, json.dumps({"error": "Chrome executable not found"}), ""))
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", X.oc_no_extension())
     code, out = run(["x", "search", "--query", "polymarket btc 5min", "--source", "cli"], tmp_path, capsys, tools)
     assert code == 3 and "404" not in out.out + out.err and "不是全站搜索" not in out.out
     assert tools.subs() == [("agent-reach", "doctor"), ("opencli", "search")]

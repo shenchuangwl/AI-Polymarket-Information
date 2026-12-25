@@ -5,7 +5,7 @@
 - 登录信息只放进 twitter-cli 子进程的环境，不进命令行、不写文件、不写回本进程的环境。
   启动第三方工具时，名字看起来像密钥的环境变量（含 TOKEN、SECRET、PASSWORD 等）一律不传。
 - 工具的标准错误和原始输出不转发、不记日志、不落盘；账号自己的资料（twitter status 的 user）读到就丢。
-- 不重试、不并发；相邻两次调用之间有间隔；一条命令的调用次数有上限。
+- 不重试、不并发；相邻两次调用之间有间隔；一条命令的调用次数有上限。（twitter-cli 自己遇到限流会重试，管不到它。）
 
 做法参考了 x-hotspots-daily 的采集部分，改掉了四处：后端名的大小写比较、任意子命令透传、
 把出错当成没有结果、把工具原始输出和账号信息写进文件。
@@ -44,7 +44,7 @@ COOKIE_VARS = {"twitter_auth_token": "TWITTER_AUTH_TOKEN", "twitter_ct0": "TWITT
 STRIPPED_VARS = ("X_BEARER_TOKEN", "NOTION_TOKEN", "NOTION_PARENT_ID", "GITHUB_TOKEN", "GH_TOKEN")
 # 名字里带这些词的环境变量（不分大小写）也不传给第三方工具：.env 里别的项目的密钥、云服务的凭据等
 SENSITIVE_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|COOKIE|CREDENTIAL|API_KEY|APIKEY|PRIVATE_KEY", re.I)
-THREAD_LIMIT = 20                                          # 读单条帖子时让 opencli 带回多少条（原帖在其中，按编号挑）
+THREAD_LIMIT = 20                                          # 读单条帖子时让工具带回会话里的多少条：回复帖前面可能排着上级帖，按编号挑
 MIN_GAP = 2.0
 PROBE_TIMEOUT = 60.0
 INSTALL_HINT = ("装其中一个再试：\n"
@@ -61,7 +61,7 @@ COMMANDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("opencli", "article"): ("twitter", "article", "{post_id}", "-f", "json"),
     ("twitter-cli", "search"): ("search", "{query}", "-n", "{count}", "--json"),
     ("twitter-cli", "user-posts"): ("user-posts", "{user}", "-n", "{count}", "--json"),
-    ("twitter-cli", "tweet"): ("tweet", "{post_id}", "-n", "1", "--json"),
+    ("twitter-cli", "tweet"): ("tweet", "{post_id}", "-n", str(THREAD_LIMIT), "--json"),
     ("twitter-cli", "article"): ("article", "{post_id}", "--json"),
     ("twitter-cli", "status"): ("status", "--json"),                    # 只给 doctor 用
     ("agent-reach", "doctor"): ("doctor", "--json"),
@@ -106,7 +106,8 @@ class CallLimitExceeded(BackendSetupError):
 
 
 class BackendUnavailable(NetworkError):
-    """超时、限流（429）、5xx、工具报网络错误（退出码 3）。遇到就停，不重试，也不换工具（是同一个账号）。"""
+    """超时、限流（429）、登录墙、5xx、工具报网络错误、opencli 的浏览器扩展没连上（退出码 3）。
+    遇到就停，不重试，也不换工具（是同一个账号）。"""
 
 
 class SearchUnsupported(Exception):
@@ -123,6 +124,10 @@ class PostMissing(Exception):
 
 class BackendError(Exception):
     """其他工具错误，或输出看不懂。绝不当成“没有结果”。"""
+
+
+class EndpointNotFound(BackendError):
+    """读内容的接口本身返回 404：多半是工具里写死的查询编号过期了。是工具出错，不能当成“帖子不存在”。"""
 
 
 # ---------------------------------------------------------------- 执行器
@@ -330,6 +335,11 @@ def _has(text: str, *codes: str, status: str = "") -> bool:
                for c in codes)
 
 
+def _endpoint_404(tool: str, sub: str) -> EndpointNotFound:
+    what = {"article": "长文", "tweets": "账号", "user-posts": "账号"}.get(sub, "帖子")
+    return EndpointNotFound(f"{tool} {sub} 的接口返回 404：可能是工具的查询编号过期，也可能是{what}不存在")
+
+
 def _classify(tool: str, sub: str, code: str, message: str) -> Exception:
     """把工具报告的错误分到我们自己的几类里。错误文字只带：我们的说明、错误代码、脱敏之后再截短的消息。
 
@@ -349,12 +359,15 @@ def _classify(tool: str, sub: str, code: str, message: str) -> Exception:
     if _has(low, "401", "403", status=status) or re.search(
             r"not.?logged|log ?in|authenticat|unauthori[sz]ed|forbidden|credential|登录", low):
         return BackendNotLoggedIn(f"{tool} 没有登录或会话已失效。{detail}")
-    # “不存在”只认明确的说法：错误代码就是 not_found，或状态码 404。消息里碰巧有 “not found”（找不到浏览器、找不到命令）不算
-    explicit = re.sub(r"[\s_-]", "", code.lower()) == "notfound" or _has(low, "404", status=status)
-    if reading and (explicit or _POST_GONE.search(low)):
-        return PostMissing("not_found", f"{tool} 报告帖子不存在或已删除")
-    if sub == "search" and explicit:
+    # 接口本身返回 404，和“没有这条”是两回事：twitter-cli 把任何 404 都报成 not_found，自己也当成“查询编号过期”去重试
+    not_found, endpoint = re.sub(r"[\s_-]", "", code.lower()) == "notfound", _has(low, "404", status=status)
+    if sub == "search" and (not_found or endpoint):
         return SearchUnsupported(f"{tool} 的站内搜索不可用（返回 404）")
+    if reading and endpoint:
+        return _endpoint_404(tool, sub)
+    # “不存在”只认明确的说法。消息里碰巧有 “not found”（找不到浏览器、找不到命令）不算
+    if reading and (not_found or _POST_GONE.search(low)):
+        return PostMissing("not_found", f"{tool} 报告帖子不存在或已删除")
     if _has(low, r"5\d\d", status=status) or re.search(
             r"network|timed? ?out|timeout|connection|econn|enotfound|unavailable", low):
         return BackendUnavailable(f"工具报告网络或服务端错误。{detail}")
@@ -377,6 +390,54 @@ def _classify_text(tool: str, sub: str, done: Completed) -> Exception:
                         "可能是工具升级后改了输出")
 
 
+# opencli 出错时（依据是 1.8.6 的源码：errors、commanderAdapter、twitter 的各个适配器）标准输出是空的，标准错误里是一段 YAML，
+# 头几行固定是 ok / error / code / message，长的句子会折成好几行；退出码按错误类型定。
+OC_CODES = frozenset({"ADAPTER_LOAD", "ARGUMENT", "AUTH_REQUIRED", "BROWSER_CONNECT", "COMMAND_EXEC", "CONFIG", "EMPTY_RESULT",
+                      "FETCH_ERROR", "LOGIN_WALL", "SELECTOR", "SESSION_BUSY", "TIMEOUT", "UNKNOWN"})
+_OC_CODE = re.compile(r"^error:[ ]*\n[ ]{2}code:[ ]*([A-Z_]{1,40})[ ]*$", re.M)      # 消息里的文字至少缩进 4 格，冒充不了
+_OC_MESSAGE = re.compile(r"^[ ]{2}message:(.*?)(?=^[ ]{0,2}\S|\Z)", re.M | re.S)
+
+
+def _opencli_envelope(stderr: str) -> tuple[str, str]:
+    """标准错误里那段 YAML 的（错误代码，消息）。代码只认已知的几个；消息把折行还原成一行，只用来判断，绝不带出去。"""
+    text = _ANSI.sub("", stderr or "")
+    m = _OC_CODE.search(text)
+    if not m:
+        return "", ""
+    body = _OC_MESSAGE.search(text, m.end())
+    return m.group(1) if m.group(1) in OC_CODES else "", " ".join(body.group(1).split()).lower() if body else ""
+
+
+def _opencli_failure(sub: str, done: Completed) -> Exception | None:
+    """opencli 以非 0 的退出码结束、标准输出里没有 JSON：按退出码和错误代码分类。None 表示工具明确说了“没有结果”（0 条）。
+
+    带出去的只有我们自己的话、退出码、已知的错误代码和 HTTP 状态码。都不认识时退回到关键词判断。"""
+    code, message = _opencli_envelope(done.stderr)
+    m = re.search(r"\bhttp (\d{3})\b", message)
+    http = m.group(1) if m else ""
+    seen = "，".join([f"退出码 {done.returncode}", *filter(None, [code, http and f"HTTP {http}"])])
+    if code == "EMPTY_RESULT" and done.returncode == 66 and sub in ("search", "tweets"):
+        return None
+    if done.returncode in (69, 78) or code in ("BROWSER_CONNECT", "ADAPTER_LOAD", "CONFIG"):
+        return BackendUnavailable(f"opencli 现在用不了（{seen}），已停止：浏览器扩展没连上或适配器没加载，先运行 pm-info doctor")
+    if http == "429" or re.search(r"rate.?limit exceeded|too many requests", message):
+        return BackendUnavailable(f"opencli {sub} 被限流了，已停止（不重试、不换工具）。{seen}")
+    if code == "LOGIN_WALL":
+        return BackendUnavailable(f"opencli {sub} 遇到了登录墙、限流或风控页面，已停止（不重试、不换工具）。"
+                                  f"在浏览器里打开 x.com 看一眼，或过一段时间再试（{seen}）")
+    if code == "AUTH_REQUIRED" or http in ("401", "403"):
+        return BackendNotLoggedIn(f"opencli 没有登录或会话已失效（{seen}）：请在浏览器里重新登录 x.com")
+    if done.returncode == 75 or code in ("TIMEOUT", "SESSION_BUSY") or http.startswith("5"):
+        return BackendUnavailable(f"opencli {sub} 超时、浏览器会话被占用或对方服务端出错，已停止（{seen}）")
+    if sub == "article" and re.search(r"has no article content|article not found", message):
+        return PostMissing("not_found", "opencli 报告没有这篇长文")
+    if http == "404":
+        return SearchUnsupported("opencli 的站内搜索不可用（返回 404）") if sub == "search" else _endpoint_404("opencli", sub)
+    if code:
+        return BackendError(f"opencli {sub} 报告出错（{seen}）")
+    return _classify_text("opencli", sub, done)
+
+
 def _exit_error(tool: str, sub: str, done: Completed) -> Exception:
     """退出码不是 0，标准输出却像一次成功的结果（例如一个空列表）：不采用。
     标准错误只用来分出“未登录”和“限流”（限流必须让整次运行停下），内容不带出来。"""
@@ -387,11 +448,16 @@ def _exit_error(tool: str, sub: str, done: Completed) -> Exception:
 
 
 def parse_output(tool: str, sub: str, done: Completed) -> list[dict]:
-    """只解析标准输出。空列表是“0 条”；非 JSON、形状不对、退出码不是 0 一律是错误，绝不当成空结果。"""
+    """只解析标准输出。空列表是“0 条”；非 JSON、形状不对、退出码不是 0 一律是错误，绝不当成空结果。
+    唯一的例外是 opencli 用专门的退出码和错误代码明确说“没有结果”（见 _opencli_failure）。"""
     try:
         data = _load_json(done.stdout)
     except ValueError:
-        raise _classify_text(tool, sub, done) from None
+        failure = (_opencli_failure(sub, done) if tool == "opencli" and done.returncode != 0
+                   else _classify_text(tool, sub, done))
+        if failure is None:
+            return []
+        raise failure from None
     if tool == "agent-reach":                              # 只取两个字段，问不到也不算错：这里不看退出码
         tw = data.get("twitter") if isinstance(data, dict) else None
         if not isinstance(tw, dict):
@@ -787,7 +853,10 @@ class CliBackend:
         except PostMissing as exc:
             raws, missing = [], status_doc(xurl, exc.status, str(exc), adapter="cli")
         except BackendError as exc:
-            return status_doc(xurl, "error", f"工具出错：{exc}", adapter="cli")
+            missing = status_doc(xurl, "error", f"工具出错：{exc}", adapter="cli")
+            if not (wants_article and isinstance(exc, EndpointNotFound)):
+                return missing
+            raws = []                                      # 帖子的接口坏了，长文走的是另一个接口：还可以单独读长文
         raw = next((r for r in raws if str(r.get("id") or "").strip() == pid), None)
         if raw is None:
             alone, failure = self._article_alone(xurl, tool, pid) if wants_article else (None, "")
