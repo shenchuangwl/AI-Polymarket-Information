@@ -1345,3 +1345,43 @@ def test_script_and_readme_describe_the_degraded_result():
     part = README.split("## 复现验证")[1].split("## 常见问题")[0]
     for text in (script, part):
         assert "degraded" in text and "退出码" in text and "4" in text and "条数等于命中" in text
+
+
+# ================================================================ 11 README 写的重试次数和等待时间与代码一致
+
+def always_limited(tmp_path, capsys, *args) -> tuple[int, list[float]]:
+    """对方一直回 429、要求等 900 秒：这条命令发了几个请求，每次等多久（只看 10 秒以上的，不算限速的间隔）。"""
+    waits: list[float] = []
+    world = Asked(lambda n, req: httpx.Response(429, headers={"Retry-After": "900"}))
+    R2.run(list(args), tmp_path, capsys, transport=world, sleep=waits.append)
+    return len(world.log), [w for w in waits if w >= 10]
+
+
+def test_the_readme_states_how_often_and_how_long_we_really_wait(tmp_path, capsys, monkeypatch):
+    """以前写“按对方给的时间等待后重试，次数有限”：对方要求等 900 秒时，实际每次只等 60 秒就再问，而且是每一条都这样来一遍。"""
+    monkeypatch.setenv("X_BEARER_TOKEN", "FAKE_X_TOKEN_abc123XYZ")
+    monkeypatch.setenv("NOTION_TOKEN", "FAKE_NOTION_TOKEN_abc123")
+    monkeypatch.setenv("NOTION_PARENT_ID", "FAKE_PARENT_abc123")
+    links = tmp_path / "links.txt"
+    links.write_text("".join(f"https://x.com/sample_user/status/{pid}\n" for pid in R2.PIDS[:3]), encoding="utf-8")
+    page = str(TC.ROOT / "tests" / "fixtures" / "sample_article.mhtml")
+    assert always_limited(tmp_path, capsys, "x", "batch", str(links)) == (3 * 5, [60] * 3 * 4)
+    assert always_limited(tmp_path, capsys, "x", "search", "--query", "a", "--query", "b") == (5, [60] * 4)      # 官方 API
+    assert always_limited(tmp_path, capsys, "x", "save", TC.URL, "--html", page, "--to", "notion") == (5, [60] * 4)
+    assert always_limited(tmp_path, capsys, "github", "search", "--timeframe", "5m") == (5, [120] * 4)
+    part = README.split("- 任何途径下都不发帖")[1].split("- 不克隆、不安装")[0]
+    for phrase in ("立刻停", "最多请求 5 次", "最多等 60 秒", "GitHub 是 120 秒", "不会等满", "按每一条算", "`x batch`", "`github collect`"):
+        assert phrase in part, phrase
+    assert "次数有限" not in part
+
+
+def test_github_collect_waits_as_long_as_it_is_told_before_one_more_round():
+    from pm_information.github.collect import GitHub
+    from pm_information.http import Http
+    waits: list[float] = []
+    world = Asked(lambda n, req: httpx.Response(429, headers={"Retry-After": "900"}))
+    http = Http(transport=httpx.MockTransport(world), max_wait=120.0, sleep=waits.append)
+    assert GitHub(http, "token-for-test", sleep=waits.append).get("/repos/a/b")[0] == 429
+    assert len(world.log) == 10 and waits == [120] * 4 + [900] + [120] * 4
+    part = README.split("- 任何途径下都不发帖")[1].split("- 不克隆、不安装")[0]
+    assert "再试一轮" in part and "约 1 小时" in part
