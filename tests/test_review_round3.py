@@ -21,7 +21,7 @@ import test_review_round2 as R2
 import test_wallet_leads as TW
 from fixtures import xcli as X
 from pm_information import cli, wallets
-from pm_information.http import BadRedirect, NetworkError
+from pm_information.http import BadReply, NetworkError
 from pm_information.log import redact, register_secret
 from pm_information.x import cli_backend as cb
 from pm_information.x import collect as xc
@@ -420,6 +420,43 @@ def test_a_redirect_to_something_that_is_not_an_address_is_a_refusal_of_that_lin
     assert code == 0 and world.log == []                   # 7 天内不再问
 
 
+def garbled(status: int = 200, **headers) -> httpx.Response:
+    """说自己是 gzip 压缩的，内容却不是。"""
+    return httpx.Response(status, headers={"Content-Encoding": "gzip", **headers}, stream=httpx.ByteStream(b"this is not gzip"))
+
+
+@pytest.mark.parametrize("kind,answer", [
+    ("短链接", lambda req: garbled()), ("短链接", lambda req: garbled(301, Location="https://polymarket.com/@someone")),
+    ("用户名", lambda req: garbled()), ("用户名", lambda req: httpx.Response(302, headers={"Location": str(req.url)})),      # 一直跳回自己
+])
+def test_an_answer_that_cannot_be_read_is_a_refusal_of_that_entry(tmp_path, capsys, kind, answer):
+    """压缩的内容解不开、一直在跳转：对方回了话，只是没法用。以前整条命令以退出码 1 中止，什么文件也不写，
+    后面的条目问不到，而且每次执行都停在同一条上。"""
+    mention(tmp_path, 101, kind, "weird1", "good1")
+    good = everyone_but({})
+    world = Asked(lambda n, req: answer(req) if "weird1" in str(req.url) else good(n, req))
+    waits: list[float] = []
+    code, out = export(tmp_path, capsys, world, sleep=waits.append)
+    assert code == 0 and out.err == "" and max(waits, default=0) < 1, out.err
+    assert "good1" in world.log[-1] and "被拒绝 1 个" in out.out and len(R2.leads_txt(tmp_path)) == 1
+    cache = R2.cache_of(tmp_path)
+    hit = cache["links"]["https://t.co/weird1"] if kind == "短链接" else cache["handles"]["weird1"]
+    assert hit["status"] == "refused" and cache["failed"] == {"links": [], "handles": []}
+    world.log.clear()
+    assert export(tmp_path, capsys, world)[0] == 0 and world.log == []
+
+
+def test_a_garbled_or_endless_answer_is_our_own_kind_of_error(make_http, clock):
+    """别的命令也一样：按 NetworkError 处理（退出码 3，或者只算这一条失败），不重试，也不说成“无法连接”。"""
+    for answer, why in ((lambda n, req: garbled(), "内容解不开"),
+                        (lambda n, req: httpx.Response(302, headers={"Location": str(req.url)}), "一直在跳转")):
+        world = Asked(answer)
+        with pytest.raises(BadReply) as e:
+            make_http(world).get("https://example.org/a")
+        assert why in str(e.value) and "无法连接" not in str(e.value) and clock.sleeps == []
+        assert len(world.log) == (1 if why == "内容解不开" else 21)      # 跟随跳转最多 20 次，之后不再从头来一遍
+
+
 @pytest.mark.parametrize("follow", [None, False])
 @pytest.mark.parametrize("target", ["https://example.com:port/", "mailto:someone@example.org", "https://xn--/", ":x://["])
 def test_a_bad_redirect_is_not_retried_and_not_called_unreachable(make_http, clock, follow, target):
@@ -428,7 +465,7 @@ def test_a_bad_redirect_is_not_retried_and_not_called_unreachable(make_http, clo
     def world(req):
         seen.append(str(req.url))
         return httpx.Response(302, headers={"Location": target})
-    with pytest.raises(BadRedirect) as e:
+    with pytest.raises(BadReply) as e:
         make_http(world).get("https://example.org/a", follow_redirects=follow)
     assert isinstance(e.value, NetworkError) and len(seen) == 1 and clock.sleeps == []      # 别的命令照旧按 NetworkError 处理
     assert "无法连接" not in str(e.value) and target not in str(e.value)
