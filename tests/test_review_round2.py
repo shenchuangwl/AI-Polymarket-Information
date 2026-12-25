@@ -861,7 +861,9 @@ def test_some_profile_lookups_failing_is_exit_0_and_says_they_will_be_asked_agai
     assert list(cache_of(tmp_path)["handles"]) == ["sample-trader"]              # 查询失败的不进缓存
     asked.clear()
     code, out = run(["wallets", "export", "--resolve-profiles"], tmp_path, capsys, transport=world)
-    assert code == 3 and set(asked) == {"nobody-here"}                           # 这次新查的只有它，又失败了：退出码 3
+    # 这次要查的只有它，又失败了；再问一个以前答过的，对方答了：是它自己的问题，不是接口不可用
+    assert code == 0 and asked == ["nobody-here", "sample-trader"] and "不算接口不可用" in out.out
+    assert list(cache_of(tmp_path)["handles"]) == ["sample-trader"]
     readme = (TC.ROOT / "README.md").read_text(encoding="utf-8")
     assert "查询失败的不进缓存，再执行一次会接着查" in readme
 

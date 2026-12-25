@@ -290,7 +290,7 @@ def test_failed_entries_take_turns(tmp_path, capsys):
     world = Asked(everyone_but(bad))
     assert export(tmp_path, capsys, world, "--expand-links")[0] == 0 and len(asked(world)) == 9
     code, out = export(tmp_path, capsys, world, "--expand-links")
-    assert code == 3 and asked(world) == ["bad1", "bad2", "bad3"]          # 只剩旧的，一个都没问到：全部失败，仍是 3
+    assert code == 0 and asked(world) == ["bad1", "bad2", "bad3", "good1"]     # 只剩旧的，一个都没问到：再问一个答过的，知道不是主机的问题
     del bad["bad5"]
     code, out = export(tmp_path, capsys, world, "--expand-links")
     assert code == 0 and asked(world) == ["bad4", "bad5", "bad1", "bad2", "bad3"]
@@ -355,7 +355,8 @@ def test_both_hosts_failing_are_both_reported(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("new,bad,code,what", [
-    ([], {}, 3, "没有新的，旧的全部失败"),
+    ([], {}, 0, "没有新的，旧的全部失败，而以前答过的那个又答了"),
+    ([], {"good1": 500, "good2": 500, "good3": 500}, 3, "没有新的，旧的全部失败，以前答过的也不答了"),
     (["n1"], {}, 0, "新的问到了，旧的照旧失败"),
     (["n1"], {"n1": 500}, 3, "新旧全部失败"),
     (["n1", "n2", "n3", "n4"], {"n2": 500, "n3": 500, "n4": 500}, 3, "做到一半对方开始不答：新的也没问成"),
@@ -374,7 +375,7 @@ def test_exit_code_tells_stubborn_entries_from_a_service_that_is_down(tmp_path, 
     got, out = export(tmp_path, capsys, world, KINDS[kind][1])
     assert got == code, (what, out.err)
     assert (out.err == "") is (code == 0) and R2.wallet_file(tmp_path, "wallet_leads.csv").is_file()
-    assert ("上次也没有问成" in out.err) is (not new)        # 只剩旧的那几个时说出来：每次都是它们的话，使用者看得出不是接口坏了
+    assert ("以前答过的" in out.err) is (code == 3 and "good1" in bad)
 
 
 def test_stubborn_links_do_not_fail_a_run_whose_new_names_were_all_found(tmp_path, capsys):
@@ -386,7 +387,7 @@ def test_stubborn_links_do_not_fail_a_run_whose_new_names_were_all_found(tmp_pat
         mention(tmp_path, 101 + n, "用户名", f"newname{n}")
         asked(world)
         code, out = export(tmp_path, capsys, world)
-        assert code == 0 and asked(world) == ["bad1", "bad2", "bad3", f"newname{n}"] and out.err == ""
+        assert code == 0 and asked(world) == ["bad1", "bad2", "bad3", "good1", f"newname{n}"] and out.err == ""
     assert {k: v for k, v in profile_statuses(tmp_path).items() if k} == {f"newname{n}": "resolved" for n in range(1, 4)}
 
 
@@ -450,7 +451,8 @@ def test_an_outage_that_starts_halfway_does_not_make_its_first_victims_stubborn(
     for day in (2, 3, 4):
         mention(tmp_path, 100 + day, OTHER[kind], f"fresh{day}")
         code, out = export(tmp_path, capsys, world)
-        assert code == 3 and len(asked(world)) == 4, (day, out.out)
+        assert code == 3 and len(asked(world)) == 5, (day, out.out)            # 3 个旧的、拿来对照的 a1，和另一个主机的那个
+    assert R2.cache_of(tmp_path)["own_fault"] == {"links": [], "handles": []}
     down.clear()                                           # 主机好了，它们却还是没问成：这才看得出是它们自己的问题
     mention(tmp_path, 105, kind, "a3")
     code, out = export(tmp_path, capsys, world)
@@ -471,7 +473,7 @@ def test_an_entry_that_was_not_asked_again_is_not_called_stubborn(tmp_path, caps
     down["短链接"] = 503
     mention(tmp_path, 103, "用户名", "someone")
     code, out = export(tmp_path, capsys, world)
-    assert code == 3 and asked(world) == ["s1", "s2", "s3", "someone"], out.out
+    assert code == 3 and asked(world) == ["s1", "s2", "s3", "fresh", "someone"], out.out
 
 
 def test_a_rate_limit_says_nothing_about_the_entry_it_hit(tmp_path, capsys):
@@ -488,6 +490,46 @@ def test_a_rate_limit_says_nothing_about_the_entry_it_hit(tmp_path, capsys):
     mention(tmp_path, 103, "用户名", "someone")
     code, out = export(tmp_path, capsys, world)
     assert code == 3 and "短链接一个也没有展开" in out.err, out.out
+
+
+@pytest.mark.parametrize("status", [500, 403, None])
+@pytest.mark.parametrize("kind", ["短链接", "用户名"])
+def test_when_only_a_stubborn_entry_is_left_an_answered_one_tells_whether_the_host_is_up(tmp_path, capsys, kind, status):
+    """真实数据里有一个用户名，用户搜索每次都回 500。别的都进了缓存之后，每次执行只剩它可问，于是每次都报接口不可用。
+    现在这个主机一个回答都没给时，再拿一个以前答过的问一次：它答了，就是那一个自己的问题；它也不答，才是主机不可用。"""
+    down, stubborn = {}, {"odd1": status}
+    world = Asked(hosts(down, stubborn))
+    mention(tmp_path, 101, kind, "good1", "odd1")
+    assert export(tmp_path, capsys, world)[0] == 0 and asked(world) == ["good1", "odd1"]
+    for _ in range(3):
+        code, out = export(tmp_path, capsys, world)
+        assert code == 0 and asked(world) == ["odd1", "good1"] and out.err == "" and "不算接口不可用" in out.out, out.err
+    down[kind] = status or 503                             # 主机真的坏了：照样是 3，并且说清楚
+    mention(tmp_path, 102, OTHER[kind], "fresh1")
+    code, out = export(tmp_path, capsys, world)
+    assert code == 3 and "以前答过的" in out.err and "不算接口不可用" not in out.out and sorted(asked(world)) == ["fresh1", "good1", "odd1"]
+    down.clear()
+    assert export(tmp_path, capsys, world)[0] == 0
+
+
+def test_the_extra_question_is_only_asked_when_it_can_tell_something(tmp_path, capsys):
+    """有别的回答、被限流、或者没有以前答过的可问，都不多问。"""
+    bad = {"odd1": 500}
+    world = Asked(everyone_but(bad))
+    mention(tmp_path, 101, "用户名", "odd1")
+    code, out = export(tmp_path, capsys, world)
+    assert code == 3 and world.log == ["odd1"]             # 还没有哪个答过
+    mention(tmp_path, 102, "用户名", "good1")
+    world.log.clear()
+    assert export(tmp_path, capsys, world)[0] == 0 and world.log == ["good1", "odd1"]
+    bad["odd1"] = 429
+    world.log.clear()
+    assert export(tmp_path, capsys, world)[0] == 3 and world.log == ["odd1"]
+    before = R2.cache_of(tmp_path)["handles"]
+    bad["odd1"] = 500
+    world.log.clear()
+    assert export(tmp_path, capsys, world)[0] == 0 and world.log == ["odd1", "good1"]
+    assert R2.cache_of(tmp_path)["handles"] == before      # 对照用的那一次不改动缓存里的结果
 
 
 def old_cache(version: str) -> dict:
@@ -526,22 +568,21 @@ def test_caches_written_by_earlier_versions_are_still_used(tmp_path, capsys, ver
     assert after["failed"] == before.get("failed", {"links": [], "handles": []}) and after["own_fault"] == {"links": [], "handles": []}
 
 
-def test_failures_from_an_earlier_cache_count_as_an_outage_until_the_host_answers_something(tmp_path, capsys):
-    """旧缓存只写着“上次没问成”，看不出当时主机好不好：先按不可用算。这个主机答了别的条目、它们又没问成之后，就不再影响退出码。"""
+def test_failures_from_an_earlier_cache_are_sorted_out_at_once(tmp_path, capsys):
+    """旧缓存只写着“上次没问成”，看不出当时主机好不好。拿缓存里答过的那个再问一次就知道：主机不可用是 3，主机是好的就是它们自己的问题。"""
     write_cache(tmp_path, old_cache("3ebba20"))
     bad = ["https://t.co/bad1", "https://t.co/bad2", "https://t.co/bad3"]
-    world = Asked(hosts({}, {"bad1": 403, "bad2": 403, "bad3": 403}))
+    down = {"短链接": 503}
+    world = Asked(hosts(down, {"bad1": 403, "bad2": 403, "bad3": 403}))
     mention(tmp_path, 101, "短链接", "bad1", "bad2", "bad3")
     mention(tmp_path, 102, "用户名", "name1")
     code, out = export(tmp_path, capsys, world)
-    assert code == 3 and "上次也没有问成" in out.err and R2.cache_of(tmp_path)["own_fault"]["links"] == []
-    mention(tmp_path, 103, "短链接", "new1")
-    code, out = export(tmp_path, capsys, world)
-    assert code == 0 and out.err == "" and sorted(R2.cache_of(tmp_path)["own_fault"]["links"]) == bad
-    mention(tmp_path, 104, "用户名", "name2")
+    assert code == 3 and "以前答过的" in out.err and R2.cache_of(tmp_path)["own_fault"]["links"] == []
+    down.clear()
+    mention(tmp_path, 103, "用户名", "name2")
     code, out = export(tmp_path, capsys, world)
     assert code == 0 and out.err == "" and "不算接口不可用" in out.out
-    assert R2.cache_of(tmp_path)["own_fault"]["links"] == R2.cache_of(tmp_path)["failed"]["links"]
+    assert sorted(R2.cache_of(tmp_path)["own_fault"]["links"]) == bad == sorted(R2.cache_of(tmp_path)["failed"]["links"])
 
 
 @pytest.mark.parametrize("column,code", [

@@ -194,7 +194,8 @@ class AskGuard:
 
     waiting 是上次没有问成的条目（缓存文件的 failed 一栏），按失败的先后排；问的过程中随时更新，最后写回去。
     上次没问成有两种原因：条目自己的问题（对方固定不答这一个），或者主机当时不可用。proven（own_fault 一栏）是已经看出属于前一种的；
-    不在里面的就是还分不清，按主机不可用对待。"""
+    不在里面的就是还分不清。这个主机这次一个回答都没给时（unclear），调用方拿一个以前答过的条目再问一次（control）；
+    没有答过的可问，才按主机不可用对待。"""
 
     def __init__(self, doing: str, nothing: str, waiting: Iterable[str] = (), proven: Iterable[str] = ()):
         self.doing, self.nothing = doing, nothing          # 在做什么；一个回答都没有时怎么说
@@ -204,6 +205,7 @@ class AskGuard:
         self.missed: list[str] = []                        # 这次没问成的，按先后
         self.answers = self.failures = self.new_failures = self.in_a_row = 0
         self.limited = False
+        self.host_up: bool | None = None                   # 对照的结果：以前答过的那个这次又答了没有。None：没有问
         self.reason = self.last_error = ""                 # reason 不为空：已经停下来，不再问这个主机
 
     def order(self, keys: Iterable[str]) -> list[str]:
@@ -233,12 +235,22 @@ class AskGuard:
             self.reason = (f"{self.doing}时连续 {self.in_a_row} 次没有问成，已停止：{exc}"
                            + (f"；{retry_after_note(retry_after)}" if retry_after else ""))
 
+    def unclear(self) -> bool:
+        """有没问成的，而这个主机这次一个回答都没给：是它不可用，还是条目自己的问题？被限流的不用分，说的就是主机。"""
+        return bool(self.failures) and not self.answers and not self.limited
+
+    def control(self, answered: bool) -> None:
+        """分不清时，拿一个以前答过的条目又问了一次：它答了，主机就是好的。"""
+        self.host_up = answered
+        self.answers += answered
+
     def own_fault(self) -> list[str]:
         """没问成的里面，看得出是条目自己有问题的：以前就看出来的，加上这次没问成、而这个主机这次答过别的条目的。
 
-        让这个主机停下来的那一串里，第一次没问成的不算：对方可能正是从那时起谁都不答了，下次再看。限流说的是主机，整串都不算。"""
+        让这个主机停下来的那一串里，第一次没问成的不算：对方可能正是从那时起谁都不答了，下次再看（停下来之后对照过、它还答的除外）。
+        限流说的是主机，整串都不算。"""
         seen = set(self.missed) if self.answers else set()
-        if self.reason:
+        if self.reason and not self.host_up:
             seen -= {k for k in self.missed[-self.in_a_row:] if self.limited or k not in self.old}
         return [k for k in self.waiting if k in self.proven or k in seen]
 
@@ -246,7 +258,7 @@ class AskGuard:
         """这个主机这次算不算不可用：算就返回原因，不算返回空字符串。anything_answered：这次不管哪个主机，有没有条目得到回答。
 
         被限流一定算。这个主机答过别的条目：有新条目没问成、并且停了下来才算；没问成的都是旧条目，或者只是其中几个没问成，不算。
-        这个主机一个回答都没有：算。别的主机答了什么，说明不了它可用；只有没问成的全是 proven 时，别的主机有回答就不算。"""
+        这个主机一个回答都没有：算。别的主机答了什么，说明不了它可用；没问成的全是 proven、又没有对照可问时，别的主机有回答就不算。"""
         if self.limited:
             return self.reason
         if not self.failures:
@@ -254,11 +266,14 @@ class AskGuard:
         if self.answers:
             return self.reason if self.new_failures else ""
         proven = self.proven.issuperset(self.missed)
-        if proven and anything_answered:
+        if self.host_up is False:
+            note = "（又拿一个以前答过的条目问了一次，也没有问成：是对方现在不可用）"
+        elif proven and anything_answered:
             return ""
-        note = "" if self.new_failures else "（这次问的几个上次也没有问成" + (
-            "：总是它们的话，是它们自己的问题）" if proven else
-            "，而这个主机这次一个回答都没给：分不清是它不可用，还是这几个自己的问题，先按它不可用算）")
+        else:
+            note = "" if self.new_failures else "（这次问的几个上次也没有问成" + (
+                "：总是它们的话，是它们自己的问题）" if proven else
+                "，而这个主机这次一个回答都没给：分不清是它不可用，还是这几个自己的问题，先按它不可用算）")
         return (self.reason or f"{self.nothing}（{self.failures} 个都失败）：{self.last_error}") + note
 
 

@@ -15,7 +15,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
 from . import __version__
@@ -747,6 +747,15 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
         if unsaved >= CACHE_FLUSH_EVERY:
             save_cache()
 
+    def tell_apart(guard: wallets_mod.AskGuard, known: str | None, ask: Callable[[str], object]) -> None:
+        """这个主机这次一个回答都没给：再问一个以前答过的，分清是主机不可用，还是没问成的那几个自己有问题。结果不进缓存。"""
+        if guard.unclear() and known is not None:
+            try:
+                ask(known)
+                guard.control(True)
+            except NetworkError as exc:
+                guard.control(bool(getattr(exc, "refused", False)))      # 只拒绝这一条，也算主机答了
+
     shorts = wallets_mod.short_links(docs)
     todo = links_guard.order(u for u in shorts if u not in links_cache)
     batch = todo[:limit]
@@ -772,6 +781,8 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
                 break
             if tried % PROGRESS_EVERY == 0:
                 say(f"短链接：已问 {tried}/{len(batch)} 个（展开 {new}，被拒绝 {refused}，失败 {links_guard.failures}）")
+        tell_apart(links_guard, next((k for k, v in links_cache.items() if isinstance(v, str) and v), None),
+                   lambda link: wallets_mod.expand(http, link))
         left = max(len(todo) - limit, 0)
         say(f"短链接 {len(shorts)} 个：新展开 {new} 个，用缓存 {len(shorts) - len(todo)} 个，失败 {links_guard.failures} 个"
             + ("（失败的不进缓存，再执行一次会接着试）" if links_guard.failures else "")
@@ -826,6 +837,8 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
                 counts[hit["status"]] = counts.get(hit["status"], 0) + 1
             if entry["wallet"] in exclude:                 # 合约地址不是钱包
                 entry["wallet"], entry["status"] = "", "excluded"
+        tell_apart(names_guard, next((k for k, v in handles_cache.items() if v.get("status") == "resolved"), None),
+                   lambda name: wallets_mod.resolve_handle(http, search_url, name))
     finally:                                               # 正常结束、中断、意外出错，都把已经问到的写进缓存
         save_cache()
     profiles = sorted(found.values(), key=lambda e: (e["kind"], e["value"].lower()))
