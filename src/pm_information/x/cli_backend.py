@@ -141,6 +141,12 @@ class BackendError(Exception):
     """其他工具错误，或输出看不懂。绝不当成“没有结果”。"""
 
 
+class BackendNotStarted(BackendError):
+    """工具装着，却启动不了：可执行文件或运行它的解释器没了（例如 cron 的 PATH 里没有 node）。首选工具这样时照样算这一次调用失败；
+    检索时换过来的另一个工具这样时，只当作它也搜不了（见 search.gather_cli）。"""
+    brief = "启动不了"
+
+
 class EndpointNotFound(BackendError):
     """读内容的接口本身返回 404：多半是工具里写死的查询编号过期了。是工具出错，不能当成“帖子不存在”。"""
 
@@ -783,11 +789,13 @@ class CliBackend:
         except subprocess.TimeoutExpired:
             raise BackendUnavailable(f"{tool} {sub} 超过 {timeout:.0f} 秒没有返回，已停止") from None
         except OSError as exc:                             # 错误文字里可能有带主目录的路径：只留类型
-            raise BackendError(f"{tool} 启动失败（{type(exc).__name__}）") from None
+            raise BackendNotStarted(f"{tool} 启动失败（{type(exc).__name__}）") from None
         finally:
             self._last_done = self._clock()
         log.debug("本机工具：%s %s 退出码 %s，标准输出 %s 字节", tool, sub, done.returncode,
                   len(done.stdout.encode("utf-8", "replace")))
+        if done.returncode in (126, 127) and not done.stdout.strip():      # /usr/bin/env 找不到或执行不了脚本第一行写的解释器
+            raise BackendNotStarted(f"{tool} 启动失败（退出码 {done.returncode}）：多半是找不到运行它的解释器，例如 PATH 里没有 node")
         return done
 
     def call(self, tool: str, sub: str, **params: object) -> list[dict]:

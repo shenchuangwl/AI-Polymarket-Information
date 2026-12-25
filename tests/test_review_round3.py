@@ -861,6 +861,8 @@ def two_tools(first: str, second=None, text: str = HIT) -> X.FakeTools:
     ("twitter-cli", X.oc_no_extension(), "浏览器扩展没连上"),                        # 例如夜里的 cron：浏览器没开
     ("twitter-cli", X.oc_err("ADAPTER_LOAD", "Failed to load adapter module"), "适配器没加载"),
     ("twitter-cli", X.Completed(78, "", "OpenCLI requires Node.js >= 20.0.0.\n"), "适配器没加载"),
+    ("twitter-cli", X.Completed(127, "", "/usr/bin/env: 'node': No such file or directory\n"), "启动不了"),      # cron 的 PATH 里没有 node
+    ("opencli", FileNotFoundError(2, "No such file or directory", "/opt/private-home-dir/bin/twitter"), "启动不了"),  # 它的虚拟环境没了
 ])
 def test_a_second_tool_that_cannot_be_used_counts_as_unable_to_search(tmp_path, capsys, monkeypatch, first, second, why):
     """首选工具搜索 404，换到的工具没登录、浏览器没开：以前整条命令当场中止，后备账号和点名账号都不读，一个文件也不写。"""
@@ -911,6 +913,42 @@ def test_the_preferred_tool_not_being_logged_in_is_still_exit_2(tmp_path, capsys
     assert code == 2 and "没有登录" in out.err and tools.subs() == [("agent-reach", "doctor"), ("opencli", "search")]
 
 
+def test_a_second_tool_that_is_gone_by_its_turn_counts_too(tmp_path, capsys, monkeypatch):
+    """开始时还在，轮到它时已经找不到了（正在升级或卸载）：和没登录一样处理，不是“首选工具没装”。"""
+    R2.with_cookies(monkeypatch)
+    tools = two_tools("opencli")
+
+    def upgraded_meanwhile(argv, env):
+        tools.installed.discard("twitter")
+        return X.oc_http(404)
+    code, out = R2.run(["x", "collect", "--query", "a"], tmp_path, capsys, tools.on("opencli", "search", upgraded_meanwhile))
+    assert code == 0 and "twitter-cli 也搜不了：没有安装" in out.out and "twitter-cli 没有安装" in out.out, out.err
+    assert tools.subs()[1:] == [("opencli", "search"), ("opencli", "tweets")]
+
+
+@pytest.mark.parametrize("done", [FileNotFoundError(2, "No such file or directory", "/opt/private-home-dir/bin/opencli"),
+                                  X.Completed(127, "", "/usr/bin/env: 'node': No such file or directory\n")])
+def test_a_preferred_tool_that_cannot_start_says_so(tmp_path, capsys, monkeypatch, done):
+    """退出码和以前一样是 3，也不换工具；以前退出码 127 说成“输出格式不认识，可能是工具升级后改了输出”。"""
+    R2.with_cookies(monkeypatch)
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", done)
+    code, out = R2.run(["x", "search", "--source", "cli", "--query", "a"], tmp_path, capsys, tools)
+    assert code == 3 and "opencli 启动失败" in out.err and "输出格式" not in out.err, out.err
+    assert "private-home-dir" not in out.out + out.err and tools.subs()[1:] == [("opencli", "search")]
+
+
+def test_a_second_tool_failing_on_one_term_still_searches_the_others(tmp_path, capsys, monkeypatch):
+    """钉住已有行为：输出看不懂之类只是这个检索词没有成，不是工具用不了：接着用它搜下一个，退出码 4。"""
+    R2.with_cookies(monkeypatch)
+    found = X.tw_ok([R2.tw_recent(PID3, "Polymarket BTC 5min found by search")])
+    tools = two_tools("opencli").on("twitter", "search", X.Completed(0, "<html>changed</html>", ""), found)
+    code, out = R2.run(["x", "collect", "--query", "a", "--query", "b"], tmp_path, capsys, tools)
+    assert code == 4 and "检索词 'a'" in out.err and "也搜不了" not in out.out
+    assert tools.subs()[1:] == [("opencli", "search")] + [("twitter", "search")] * 2
+    digest = R2.load(tmp_path, "digest.json")
+    assert [e["post_id"] for e in digest["items"]] == [PID3] and digest["mode"] == "search"
+
+
 def test_a_second_tool_whose_session_ends_half_way_keeps_what_it_found(tmp_path, capsys, monkeypatch):
     R2.with_cookies(monkeypatch)
     tools = two_tools("opencli").on("twitter", "search", X.tw_ok([R2.tw_recent(PID3, "Polymarket BTC 5min found by search")]), NOT_LOGGED_IN)
@@ -959,7 +997,7 @@ def test_an_account_whose_recent_posts_are_all_retweets_is_not_called_empty(tmp_
 
 def test_readme_says_what_happens_when_the_second_tool_cannot_be_used():
     part = README.split("**站内搜索不可用时。**")[1].split("**完整度。**")[0]
-    for phrase in ("当作它也搜不了", "没登录", "浏览器扩展没连上", "仍然立刻停", "首选工具自己没登录", "退出码 2", "点名"):
+    for phrase in ("当作它也搜不了", "没登录", "浏览器扩展没连上", "启动不了", "仍然立刻停", "首选工具自己没登录", "退出码 2", "点名"):
         assert phrase in part, phrase
     table = README.split("**OpenCLI 出错时。**")[1].split("**已知限制")[0]
     assert "换过来的" in table                               # 对照表里“立刻停”的两行，对换过来的工具不成立

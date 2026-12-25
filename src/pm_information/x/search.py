@@ -225,7 +225,7 @@ class CliGather:
     """本机会话后端取回的东西和经过（x search 和 x collect 共用）。中途出错时，已经取回的还在里面。"""
     items: list = field(default_factory=list)              # Item，按取回顺序，没有去重
     tools: list[str] = field(default_factory=list)         # 实际取回过内容的工具
-    unsupported: list[str] = field(default_factory=list)   # 搜不了的工具：搜索接口返回 404，或者换过去才发现没登录、没连上浏览器
+    unsupported: list[str] = field(default_factory=list)   # 搜不了的工具：搜索接口返回 404，或者换过去才发现它自己用不了
     fallback_accounts: int = 0                             # 走后备时读了几个账号的时间线；0 表示没有走后备
     fallback_ids: set[str] = field(default_factory=set)    # 后备取回的帖子编号
     failures: list[str] = field(default_factory=list)      # 失败的检索词或账号（其余的照常进行）
@@ -259,8 +259,8 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
                notify: Callable[[str], None] | None = None) -> CliGather:
     """逐个检索词搜索 → （搜索不可用时）换工具 → 再不行读后备账号的时间线 → 读 accounts 里的账号。
 
-    限流、超时、登录墙，以及首选工具自己没登录或用不了，会直接抛出（调用方先把 into 里已经取回的写盘）。
-    换过来的工具没登录、没连上浏览器时，只当作它也搜不了，接着往下走：首选工具还能读账号。
+    限流、超时、登录墙，以及首选工具自己没登录、没连上浏览器，会直接抛出（调用方先把 into 里已经取回的写盘）。
+    换过来的工具自己用不了（没登录、没连上浏览器、启动不了）时，只当作它也搜不了，接着往下走：首选工具还能读账号。
     搜不了、又没有读到后备账号时抛出 NoSearchPath；还有点名的账号可读时不抛，读完它们，检索没有做成记进 failures。
     单个检索词的其他错误记进 failures，继续下一个。
     accounts 是使用者点名要读的账号：它们的帖子不按关键词过滤，即使同一个账号也写在 fallback_accounts 里。
@@ -302,15 +302,16 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
                 reason = "返回 404"
                 if len(tools) > 1:
                     say(f"{tool} 的站内搜索不可用（{reason}），改用 {tools[1]} 搜索")
-            except (BackendNotInstalled, BackendNotLoggedIn, BackendNotReady) as exc:
-                if tool == order[0] or getattr(exc, "restricted", False):
-                    raise                                  # 首选工具自己用不了，或者是账号被锁住了：立刻停
-                reason = exc.brief                         # 换过来的工具没准备好：等于它也搜不了
-                say(f"{tool} 也搜不了：{reason}")
-            except BackendError as exc:
-                into.failures.append(f"检索词 {q!r}：{exc}")
-                into.search_failed += 1
-                continue
+            except (BackendNotInstalled, BackendNotLoggedIn, BackendNotReady, BackendError) as exc:
+                reason = getattr(exc, "brief", "")         # 不为空：工具自己用不了，和对方、和这个检索词都无关
+                if reason and tool != order[0] and not getattr(exc, "restricted", False):
+                    say(f"{tool} 也搜不了：{reason}")          # 换过来的工具用不了：等于它也搜不了
+                elif isinstance(exc, BackendError):        # 只是这个检索词没有成
+                    into.failures.append(f"检索词 {q!r}：{exc}")
+                    into.search_failed += 1
+                    continue
+                else:                                      # 首选工具自己用不了，或者是账号被锁住了：立刻停
+                    raise
             else:
                 keep(tool, got)
                 into.search_ok += 1
