@@ -533,11 +533,11 @@ GITHUB_TOKEN="$(gh auth token)" .venv/bin/python scripts/verify_newstd.py       
 .venv/bin/python scripts/verify_newstd.py --skip-github --x-backend auto   # 可选：另外用本机已登录的 X 会话检索一遍
 ```
 
-脚本逐步打印结果，并把计数和状态写到 `out/verify_newstd/verify_newstd_summary.json`。一次完整运行的结果样例见 `examples/newstd_verify_summary.json`（v1.1.0，2026-12-24，带 `--x-backend auto`：九个步骤全部通过）。帖子和仓库随时可能被删除或改名，所以数量会变化；判定标准是每一步都成功执行并有明确状态，不是数量与样例相同。
+脚本逐步打印结果，并把计数和状态写到 `out/verify_newstd/verify_newstd_summary.json`。退出码：0 是必做步骤全部通过，1 是有步骤未通过（`failed`），4 是没有未通过的、但有步骤是 `degraded`（见下），不能当成通过。一次完整运行的结果样例见 `examples/newstd_verify_summary.json`（v1.1.0，2026-12-24，带 `--x-backend auto`：九个步骤全部通过）。帖子和仓库随时可能被删除或改名，所以数量会变化；判定标准是每一步都成功执行并有明确状态，不是数量与样例相同。
 
 说明：X 的关键词检索没有令牌时走“链接清单”路径。`examples/newstd_x_links_5min.txt` 里的链接是 2026-12-24 用通用搜索引擎检索这两个关键词得到的，只含公开帖子的链接。
 
-`--x-backend auto|opencli|twitter-cli` 增加一个可选步骤 `x-cli-search`：经本机会话后端检索同样两个关键词，再用官方嵌入接口逐条核对命中的链接：至少一条 `ok`、没有 `error`，`not_found` 加 `unavailable` 不超过命中数的一半才算通过（后端返回的帖子，官方接口说不存在或看不了的不能占多数）；各状态的数量写在摘要的 `link_statuses` 里。默认是 `off`，别人照这一节跑验证时不会在不知情的情况下用到自己的登录会话；本机没装工具或没登录时这一步记为跳过。摘要里只有计数、工具名和方式：`"mode": "search"` 是站内搜索，`"mode": "timeline_fallback"` 是账号时间线加本地过滤，后者不能当成“站内搜索通过”。
+`--x-backend auto|opencli|twitter-cli` 增加一个可选步骤 `x-cli-search`：经本机会话后端检索同样两个关键词，再用官方嵌入接口逐条核对命中的链接。核对命令正常结束、核对的条数等于命中的条数、至少一条 `ok`、没有 `error`，`not_found` 加 `unavailable` 不超过命中数的一半才算通过（后端返回的帖子，官方接口说不存在或看不了的不能占多数）；各状态的数量写在摘要的 `link_statuses` 里。开始前会删掉这一步上一次留下的结果文件。默认是 `off`，别人照这一节跑验证时不会在不知情的情况下用到自己的登录会话；本机没装工具或没登录时这一步记为跳过。摘要里只有计数、工具名和方式：`"mode": "search"` 是站内搜索；`"mode": "timeline_fallback"` 是站内搜索不可用、改读了账号时间线加本地过滤，这时别的条件都满足也只记 `degraded`，不记 `passed`，整体结果同样是 `degraded`，退出码 4。
 
 ## 常见问题
 

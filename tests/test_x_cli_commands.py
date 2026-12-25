@@ -453,7 +453,7 @@ def test_verification_step_drives_the_real_command_and_reports_counts_only(tmp_p
     tools = X.FakeTools(installed=("twitter",)).on("twitter", "search", X.tw_err()).on(
         "twitter", "user-posts", X.tw_ok([X.tw_post(PID, "Polymarket BTC 5min markets are live", screen="Polymarket")]))
     ok, detail = mod.cli_search_step(tmp_path / "b", "twitter-cli", run=runner_for(tools))
-    assert ok is True and detail["mode"] == "timeline_fallback" and detail["tools"] == ["twitter-cli"]   # 不能写成站内搜索
+    assert ok == "degraded" and detail["mode"] == "timeline_fallback" and detail["tools"] == ["twitter-cli"]   # 不算站内搜索通过
     tools = X.FakeTools(installed=("opencli",)).on("opencli", "search", X.out([X.oc_post(PID2, MISS)]))
     ok, detail = mod.cli_search_step(tmp_path / "c", "opencli", run=runner_for(tools))
     assert ok is False and detail["matched_posts"] == 0 and detail["verify_links_exit_code"] == -1       # 一条都没命中：不通过

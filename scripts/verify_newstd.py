@@ -11,9 +11,10 @@
   1 doctor            必需的接口可用
   2 x-search          无令牌时给出清楚的提示（退出码 2）；用链接清单检索两个关键词，至少命中 1 条，每条链接都有明确状态
     x-cli-search      （可选，--x-backend 启用）经本机会话后端检索同样两个关键词：退出码 0，每行有状态且来源以 cli: 开头，
-                      至少命中 1 条；再用官方嵌入接口逐条核对命中的链接：至少一条 ok、没有 error，
-                      not_found 加 unavailable 不超过命中数的一半。摘要里写明方式（search 或 timeline_fallback）
-                      和各状态的数量（link_statuses）
+                      至少命中 1 条；再用官方嵌入接口逐条核对命中的链接：核对命令的退出码 0，核对的条数等于命中的条数，
+                      至少一条 ok、没有 error，not_found 加 unavailable 不超过命中数的一半。摘要里写明方式
+                      （search 或 timeline_fallback）和各状态的数量（link_statuses）。站内搜索不可用、改读了账号时间线
+                      （timeline_fallback）的，上面几条都满足也只记 degraded，不记 passed
   3 x-batch           把清单里的帖子保存到本地资料库
   4 html-notion       用 HTML 适配器解析自带的样例网页，--dry-run 生成 Notion 请求并通过限制检查
   5 evidence          生成证据包，引用检查能通过，也能发现写错的数字
@@ -21,7 +22,9 @@
   7 malware           真实查询 OSV：ts-big-number、npm-doc-builder 命中恶意包记录
   8 github            检索（--timeframe 5m）、采集、评估、出报告，F-01、F-02、G-01 … G-05 齐全
 
-结果写到 <输出目录>/verify_newstd_summary.json（只有计数和状态，不含帖子正文）。全部必做步骤通过时退出码为 0。
+结果写到 <输出目录>/verify_newstd_summary.json（只有计数和状态，不含帖子正文）。
+退出码：0 全部必做步骤通过（result 是 passed 或 passed_with_skips）；1 有步骤未通过（failed）；
+4 没有未通过的，但有步骤是 degraded：不能当成通过。
 链接清单默认用 examples/newstd_x_links_5min.txt（只有公开帖子的链接）；可以用 --links 换成自己的清单。
 """
 
@@ -55,29 +58,32 @@ def rows(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
-def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | None, dict]:
-    """可选步骤：经本机会话后端检索两个关键词，再用官方嵌入接口逐条核对命中的链接。返回（是否通过，摘要）。
+def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | str | None, dict]:
+    """可选步骤：经本机会话后端检索两个关键词，再用官方嵌入接口逐条核对命中的链接。返回（结果，摘要）。
+    结果是 True（通过）、False（未通过）、"degraded" 或 None（没有启用、没装工具、没登录：记为跳过）。
 
-    核对的判定：至少一条 ok（确实存在且公开），没有 error（都核对成了），not_found 加 unavailable 不超过命中数的一半
-    （后端返回的帖子，官方接口说不存在或看不了的，不能占多数）。各状态的数量写在摘要的 link_statuses 里。
+    核对的判定：核对命令正常结束，核对的条数等于命中的条数（按帖子编号去重），至少一条 ok（确实存在且公开），
+    没有 error（都核对成了），not_found 加 unavailable 不超过命中数的一半（后端返回的帖子，官方接口说不存在或看不了的，
+    不能占多数）。各状态的数量写在摘要的 link_statuses 里。
 
-    摘要只有计数、工具名和方式，不含帖子正文、账号名和路径。用了时间线后备时方式写 timeline_fallback，
-    不能当成“站内搜索通过”。没有启用、没装工具或没登录时返回 None（记为跳过）。"""
+    站内搜索不可用、改读了账号时间线时，方式写 timeline_fallback，别的都满足也只算 "degraded"：接口异常不能判定为通过。
+    摘要只有计数、工具名和方式，不含帖子正文、账号名和路径。"""
     if backend == "off":
         return None, {"reason": "没有用 --x-backend 启用"}
     out.mkdir(parents=True, exist_ok=True)
     conf = out / "x_backend.toml"
     conf.write_text(f'[x.cli]\nbackend = "{backend}"\n', encoding="utf-8")
-    cli_csv = out / "x" / "search_results_cli.csv"
+    cli_csv, verify_csv = out / "x" / "search_results_cli.csv", out / "x" / "verify_links_cli.csv"
+    for old in (cli_csv, verify_csv, out / "x" / "search_links.txt"):      # 上一次留下的结果不能当成这一次的
+        old.unlink(missing_ok=True)
     code, text = run(out, "--config", str(conf), "x", "search", *sum((["--query", q] for q in QUERIES), []),
                      "--source", "cli", "--out", str(cli_csv))
     if code == 2 and any(w in text for w in ("没有找到", "没有安装", "没有登录", "TWITTER_AUTH_TOKEN")):
         return None, {"reason": "本机没有可用的工具，或工具没有登录", "exit_code": code, "backend": backend}
     found = rows(cli_csv) if cli_csv.is_file() else []
     sources = sorted({r["source"] for r in found})
-    timeline = any(src.rsplit(":", 1)[-1] in ("tweets", "user-posts") for src in sources)
+    timeline = "不是全站搜索" in text or any(src.rsplit(":", 1)[-1] in ("tweets", "user-posts") for src in sources)
     matched = len({r["post_id"] for r in found if r["matched"] == "yes"})
-    verify_csv = out / "x" / "verify_links_cli.csv"
     code_v, verified = -1, []
     if code == 0 and matched:                              # 用官方嵌入接口独立核对：这些帖子是不是确实存在且公开
         code_v, _ = run(out, "x", "verify-links", str(out / "x" / "search_links.txt"), "--out", str(verify_csv))
@@ -86,16 +92,27 @@ def cli_search_step(out: Path, backend: str, run=run) -> tuple[bool | None, dict
     for r in verified:
         link_statuses[r["status"]] = link_statuses.get(r["status"], 0) + 1
     doubtful = link_statuses.get("not_found", 0) + link_statuses.get("unavailable", 0)
-    links_ok = (link_statuses.get("ok", 0) >= 1 and link_statuses.get("error", 0) == 0 and doubtful * 2 <= matched
+    links_ok = (code_v == 0 and len({r["post_id"] for r in verified}) == matched
+                and link_statuses.get("ok", 0) >= 1 and link_statuses.get("error", 0) == 0 and doubtful * 2 <= matched
                 and all(r["status"] for r in verified))
     passed = (code == 0 and matched >= 1 and links_ok
               and all(r["status"] and r["source"].startswith("cli:") for r in found))
-    return passed, {"exit_code": code, "backend": backend,
+    return ("degraded" if passed and timeline else passed), {
+                    "exit_code": code, "backend": backend,
                     "tools": sorted({src.split(":")[1] for src in sources if src.count(":") >= 2}),
                     "mode": "timeline_fallback" if timeline else "search",
                     "posts": len({r["post_id"] for r in found}), "matched_posts": matched,
                     "matched_by_query": {q: len({r["post_id"] for r in found if r["query"] == q}) for q in QUERIES},
                     "verify_links_exit_code": code_v, "link_statuses": link_statuses}
+
+
+def overall(statuses: list[str]) -> tuple[str, int]:
+    """各步的状态 → （整体结果，退出码）。未通过的优先；没有未通过、但有 degraded 的，整体也不算通过。"""
+    if "failed" in statuses:
+        return "failed", 1
+    if "degraded" in statuses:
+        return "degraded", 4
+    return ("passed_with_skips" if "skipped" in statuses else "passed"), 0
 
 
 def main() -> int:
@@ -113,8 +130,8 @@ def main() -> int:
     summary: dict = {"standard": {"x_queries": QUERIES, "timeframe": "5m", "market_period_seconds": 300},
                      "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "steps": steps}
 
-    def step(name: str, ok: bool | None, detail: dict) -> None:
-        status = "passed" if ok else "skipped" if ok is None else "failed"
+    def step(name: str, ok: bool | str | None, detail: dict) -> None:
+        status = ok if isinstance(ok, str) else "passed" if ok else "skipped" if ok is None else "failed"
         steps.append({"step": name, "status": status, **detail})
         print(f"[{status:^7}] {name}: " + json.dumps(detail, ensure_ascii=False), flush=True)
 
@@ -226,13 +243,13 @@ def main() -> int:
               "reports": present})
 
     summary["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    failed = [s["step"] for s in steps if s["status"] == "failed"]
-    skipped = [s["step"] for s in steps if s["status"] == "skipped"]
-    summary["result"] = "failed" if failed else "passed_with_skips" if skipped else "passed"
+    failed, degraded, skipped = ([s["step"] for s in steps if s["status"] == status] or "无"
+                                 for status in ("failed", "degraded", "skipped"))
+    summary["result"], exit_code = overall([s["status"] for s in steps])
     target = out / "verify_newstd_summary.json"
     target.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"结果：{summary['result']}；未通过 {failed or '无'}；跳过 {skipped or '无'}。摘要：{target}")
-    return 1 if failed else 0
+    print(f"结果：{summary['result']}；未通过 {failed}；降级（degraded，不算通过）{degraded}；跳过 {skipped}。摘要：{target}")
+    return exit_code
 
 
 if __name__ == "__main__":

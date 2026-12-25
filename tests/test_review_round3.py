@@ -336,8 +336,8 @@ def test_interrupt_notes_for_commands_that_resume(tmp_path, capsys):
     assert code == 1 and INTERRUPT in note and "保留" in note and "接着做" in note and "从头开始" not in note
 
 
-def github_collect(tmp_path, capsys, *args, stop_on: str):
-    """采集两个仓库，读到 stop_on 时模拟 Ctrl-C。"""
+def github_collect(tmp_path, capsys, *args, stop_on: str, names=("new/name", "b/two")):
+    """按顺序采集 names 里的仓库，读到 stop_on 时模拟 Ctrl-C。"""
     server = TG.FakeGitHub()
 
     def handler(req):
@@ -347,7 +347,7 @@ def github_collect(tmp_path, capsys, *args, stop_on: str):
     folder = tmp_path / "out" / "github"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "candidates.json").write_text(json.dumps({"timeframe": "5m", "candidates": [
-        {"full_name": n, "category": "strategy", "sources": ["search"]} for n in ("new/name", "b/two")]}), encoding="utf-8")
+        {"full_name": n, "category": "strategy", "sources": ["search"]} for n in names]}), encoding="utf-8")
     return R2.run(["github", "collect", *args], tmp_path, capsys, transport=handler, cfg="[github]\nworkers = 1\n")
 
 
@@ -356,7 +356,7 @@ def test_github_collect_resumes_unless_everything_is_being_refreshed(tmp_path, c
     assert code == 1 and "保留" in interrupted_note(out) and "接着做" in interrupted_note(out)
     code, out = github_collect(tmp_path, capsys, "--refresh", stop_on="/repos/b/two")
     assert code == 1 and "从头开始" in interrupted_note(out)      # 带着 --refresh 重新执行，就是全部重新采集
-    code, out = github_collect(tmp_path / "none", capsys, stop_on="/repos/new/name")
+    code, out = github_collect(tmp_path / "none", capsys, stop_on="/repos/new/name", names=("new/name",))
     assert code == 1 and "没有写出任何文件" in interrupted_note(out) and "保留" not in interrupted_note(out)
 
 
@@ -774,3 +774,118 @@ def test_cutting_a_huge_message_never_splits_a_registered_secret():
     for lead in range(0, 165, 7):                          # 让截断点落在密钥的不同位置
         text = str(cb._classify("twitter-cli", "search", "api_error", "x" * lead + " " + (secret + " ") * 40))
         assert secret[:8] not in text and "***" in text
+
+
+# ================================================================ 10 验证脚本真的核对；改读时间线不算通过
+
+def in_process(tools, capsys, world=TC.world):
+    """代替验证脚本的 run()：在本进程里跑真实的命令行，工具和网络是假的。"""
+    def run(out, *args, env=None):
+        capsys.readouterr()                                # 脚本自己打印的步骤结果不算进命令的输出
+        try:
+            code = cli.main(["--out-dir", str(out), *args], transport=httpx.MockTransport(world), sleep=lambda s: None,
+                            runner=tools, which=tools.which)
+        except SystemExit as exc:                          # --version
+            code = exc.code
+        cap = capsys.readouterr()
+        return code, cap.out + cap.err
+    return run
+
+
+def four_hits() -> X.FakeTools:
+    return opencli(X.out([X.oc_post(pid, HIT) for pid in R2.PIDS]), X.out([]))
+
+
+def test_results_left_by_an_earlier_run_do_not_count(tmp_path, capsys):
+    """同一个输出目录第二次运行，verify-links 没写文件就退出：以前拿上一次的文件判通过。"""
+    script = R2.verify_script()
+    assert script.cli_search_step(tmp_path, "opencli", run=in_process(four_hits(), capsys))[0] is True
+    real = in_process(four_hits(), capsys)
+
+    def broken(out, *args, env=None):
+        return (1, "运行出错") if "verify-links" in args else real(out, *args)
+    ok, detail = script.cli_search_step(tmp_path, "opencli", run=broken)
+    assert ok is False and detail["verify_links_exit_code"] == 1 and detail["link_statuses"] == {}
+    assert not (tmp_path / "x" / "verify_links_cli.csv").exists()
+    ok, detail = script.cli_search_step(tmp_path, "opencli", run=lambda out, *a, env=None: (1, "运行出错"))
+    assert ok is False and detail["matched_posts"] == 0    # 检索自己没写出结果时同理
+
+
+def test_a_check_that_dies_half_way_is_not_a_pass(tmp_path, capsys):
+    """全新目录：命中 4 条，只核对了 2 条就崩溃，写出来的部分结果都是 ok。以前判通过。"""
+    asked = []
+
+    def world(req):
+        asked.append(req.url.host)
+        if len(asked) == 3:
+            raise RuntimeError("boom")
+        return TC.world(req)
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "opencli", run=in_process(four_hits(), capsys, world))
+    assert ok is False and detail["link_statuses"] == {"ok": 2} and detail["verify_links_exit_code"] == 1
+
+
+def test_every_matched_post_has_to_be_checked(tmp_path, capsys):
+    """verify-links 退出码是 0，但核对的条数比命中的少（按帖子编号去重）：不算通过。"""
+    real = in_process(four_hits(), capsys)
+
+    def fewer(out, *args, env=None):
+        if "verify-links" in args:                         # 链接清单里少了一条，另有一条重复的写法
+            links = out / "x" / "search_links.txt"
+            first, second, third, _ = links.read_text(encoding="utf-8").split()
+            links.write_text("\n".join([first, first + "?s=20", second, third]) + "\n", encoding="utf-8")
+        return real(out, *args)
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "opencli", run=fewer)
+    assert ok is False and detail["verify_links_exit_code"] == 0 and detail["link_statuses"] == {"ok": 4}
+
+
+def run_verify_script(tmp_path, capsys, monkeypatch, tools, backend: str, world=TC.world):
+    """离线跑一遍完整的验证脚本（不含 GitHub 步骤）。返回（退出码，摘要，各步的状态）。"""
+    import types
+    script = R2.verify_script()
+    osv = json.dumps({"ts-big-number": ["MAL-2026-1"], "npm-doc-builder": ["MAL-2026-2"]})
+    monkeypatch.setattr(script, "run", in_process(tools, capsys, world))
+    monkeypatch.setattr(script.cli_search_step, "__defaults__", (script.run,))
+    monkeypatch.setattr(script, "subprocess", types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=osv)))      # 查 OSV 的那一步不联网
+    monkeypatch.setattr(sys, "argv", ["verify_newstd.py", "--out-dir", str(tmp_path), "--skip-github", "--x-backend", backend])
+    code = script.main()
+    summary = json.loads((tmp_path / "verify_newstd_summary.json").read_text(encoding="utf-8"))
+    return code, summary, {s["step"]: s["status"] for s in summary["steps"]}
+
+
+def timeline_only(monkeypatch) -> X.FakeTools:
+    R2.with_cookies(monkeypatch)
+    return X.FakeTools(installed=("twitter",)).on("twitter", "search", X.tw_err()).on(
+        "twitter", "user-posts", X.tw_ok([X.tw_post(PID, HIT, screen="Polymarket")]))
+
+
+def test_reading_timelines_instead_of_searching_is_degraded_not_passed(tmp_path, capsys, monkeypatch):
+    code, summary, steps = run_verify_script(tmp_path, capsys, monkeypatch, timeline_only(monkeypatch), "twitter-cli")
+    assert steps["x-cli-search"] == "degraded" and steps["github"] == "skipped", summary
+    assert {v for k, v in steps.items() if k not in ("x-cli-search", "github")} == {"passed"}
+    assert summary["result"] == "degraded" and code == 4
+    assert "degraded" in capsys.readouterr().out
+
+
+def test_a_real_site_search_still_passes_and_a_failure_still_wins(tmp_path, capsys, monkeypatch):
+    code, summary, steps = run_verify_script(tmp_path / "a", capsys, monkeypatch, four_hits(), "opencli")
+    assert (code, summary["result"], steps["x-cli-search"]) == (0, "passed_with_skips", "passed"), summary
+
+    def no_osv(req):                                       # 别的步骤没通过：整体是 failed，不会被 degraded 盖住
+        return httpx.Response(500) if req.url.host == "api.osv.dev" else TC.world(req)
+    code, summary, steps = run_verify_script(tmp_path / "b", capsys, monkeypatch, timeline_only(monkeypatch), "twitter-cli", no_osv)
+    assert steps["doctor"] == "failed" and steps["x-cli-search"] == "degraded" and (code, summary["result"]) == (1, "failed")
+
+
+def test_a_fallback_whose_links_do_not_check_out_is_failed_not_degraded(tmp_path, capsys, monkeypatch):
+    """钉住已有行为：核对不上的照旧是未通过，degraded 不是放宽。"""
+    gone = in_process(timeline_only(monkeypatch), capsys, lambda req: httpx.Response(404))
+    ok, detail = R2.verify_script().cli_search_step(tmp_path, "twitter-cli", run=gone)
+    assert ok is False and detail["mode"] == "timeline_fallback" and detail["link_statuses"] == {"not_found": 1}
+
+
+def test_script_and_readme_describe_the_degraded_result():
+    script = (TC.ROOT / "scripts" / "verify_newstd.py").read_text(encoding="utf-8").split("from __future__")[0]
+    part = README.split("## 复现验证")[1].split("## 常见问题")[0]
+    for text in (script, part):
+        assert "degraded" in text and "退出码" in text and "4" in text and "条数等于命中" in text
