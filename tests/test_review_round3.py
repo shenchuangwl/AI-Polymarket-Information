@@ -186,6 +186,12 @@ def test_an_unreachable_service_is_given_up_after_three_links(tmp_path, capsys):
     assert code == 3 and len(set(world.log)) == 3 and "连续 3 次" in out.err
 
 
+def test_stopping_on_the_very_last_item_does_not_mention_leftovers(tmp_path, capsys):
+    TW.fill_store(tmp_path, R2.many_links(3))
+    code, out = export(tmp_path, capsys, Asked(lambda n, req: httpx.Response(503)), "--expand-links")
+    assert code == 3 and "失败 3 个" in out.out and "没有问的" not in out.out
+
+
 def test_a_success_in_between_restarts_the_count(tmp_path, capsys):
     TW.fill_store(tmp_path, R2.many_links(12))
     world = Asked(lambda n, req: to_profile(n, req) if n % 3 == 0 else httpx.Response(503))
@@ -570,9 +576,17 @@ def test_an_opencli_search_404_falls_back_like_the_other_tool_does(tmp_path, cap
     args = ["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--query", "b"]
     code, out = R2.run(args, tmp_path, capsys, tools)
     assert code == 0 and tools.subs()[1:] == [("opencli", "search")] + [("twitter", "search")] * 2      # 换另一个工具
+    assert "opencli 的站内搜索不可用（返回 404），改用 twitter-cli 搜索" in out.out
     tools = opencli(X.oc_http(404)).on("opencli", "tweets", X.out([X.oc_post(PID, HIT, author="Polymarket")]))
     code, out = R2.run(args, tmp_path / "alone", capsys, tools)
     assert code == 0 and tools.subs() == [("opencli", "search"), ("opencli", "tweets")] and "不是全站搜索" in out.out
+
+
+def test_switching_to_a_tool_that_is_not_logged_in_explains_why_it_came_up(tmp_path, capsys):
+    """只用 OpenCLI 的人看到“twitter-cli 需要 TWITTER_AUTH_TOKEN”会摸不着头脑：要先说明是 OpenCLI 的搜索不可用、换了工具。"""
+    tools = X.FakeTools(installed=("opencli", "twitter")).on("opencli", "search", X.oc_http(404))
+    code, out = R2.run(["x", "search", "--source", "cli", "--query", "a"], tmp_path, capsys, tools)
+    assert code == 2 and "TWITTER_AUTH_TOKEN" in out.err and "改用 twitter-cli 搜索" in out.out
 
 
 def test_a_plain_link_post_gets_no_false_tool_error(tmp_path, capsys):
@@ -882,6 +896,11 @@ def test_a_fallback_whose_links_do_not_check_out_is_failed_not_degraded(tmp_path
     gone = in_process(timeline_only(monkeypatch), capsys, lambda req: httpx.Response(404))
     ok, detail = R2.verify_script().cli_search_step(tmp_path, "twitter-cli", run=gone)
     assert ok is False and detail["mode"] == "timeline_fallback" and detail["link_statuses"] == {"not_found": 1}
+
+
+def test_readme_no_longer_says_that_releases_are_unverified():
+    """两次发布之后都用 wheel 装过、跑过，发版步骤也执行过两次：“发布之后补验”已经过时。"""
+    assert "补验" not in README and "pip install <文件名>.whl` 安装。" in README
 
 
 def test_script_and_readme_describe_the_degraded_result():

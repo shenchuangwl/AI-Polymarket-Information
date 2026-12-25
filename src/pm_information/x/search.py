@@ -290,6 +290,8 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
                 into.unsupported.append(tool)
                 tools.pop(0)
                 pending = pending[idx:]
+                if tools:
+                    say(f"{tool} 的站内搜索不可用（返回 404），改用 {tools[0]} 搜索")
                 break
             except BackendError as exc:
                 into.failures.append(f"检索词 {q!r}：{exc}")

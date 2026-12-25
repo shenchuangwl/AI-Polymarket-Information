@@ -48,7 +48,7 @@ python3 -m venv .venv
 
 下面的命令都假设已经激活这个环境（`source .venv/bin/activate`），或者把 `pm-info` 换成 `.venv/bin/pm-info`。
 
-也可以从 [Releases](https://github.com/shenchuangwl/AI-Polymarket-Information/releases) 下载 wheel 后用 `pip install <文件名>.whl` 安装（发布之后补验）。
+也可以从 [Releases](https://github.com/shenchuangwl/AI-Polymarket-Information/releases) 下载 wheel 后用 `pip install <文件名>.whl` 安装。
 
 ## 快速开始
 
@@ -293,7 +293,7 @@ $ pm-info --config config/local.toml x collect --timeframe 5m
 
 采集做到一半停下来（限流、超时、工具用不了、按 Ctrl-C、收到 SIGTERM、预料之外的错误）时，已取回的先整理写盘，抬头写“这次采集中止（原因），清单不完整”。当天目录里已经有一份没有中止的清单时不去盖它，残缺的这份写到 `digest.aborted.json`、`digest.aborted.md`；没有时写正常的文件名。`collect_summary.json` 的 `digest_files` 写明这次写的是哪两个文件。一条都没取回就停下来时不写任何文件。重新执行是从头开始，不会接着上次的做。
 
-退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、超时是 3；一部分调用失败是 4（检索全部出错、只有账号时间线读到内容也是 4）；按 Ctrl-C、收到 SIGTERM 或出现预料之外的错误是 1。
+退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、登录墙、超时、浏览器扩展没连上是 3；一部分调用失败是 4（检索全部出错、只有账号时间线读到内容也是 4）；按 Ctrl-C、收到 SIGTERM 或出现预料之外的错误是 1。
 
 定时执行交给系统的 cron，本工具不内置调度器。每天一次、日志追加到文件的例子（同一天重复执行会覆盖当天目录里的清单）：
 
@@ -605,7 +605,7 @@ gh workflow run release.yml --ref main -f version=1.0.1    # 预演：检查、�
 git tag -a v1.0.1 -m "v1.0.1" && git push origin v1.0.1    # 推送标签后自动发布 Release
 ```
 
-推送标签会触发 `.github/workflows/release.yml`：检查版本一致 → 跑 CI → 构建 wheel 和 sdist → 生成 `SHA256SUMS.txt` → 创建 Release（标题是标签名，正文首行是发布日期，其后是更新日志的对应章节）。已发布的标签和 Release 不修改、不删除；要修正就发新的补丁版本。修复用补丁号，兼容的新功能用次版本号，不兼容的改动用主版本号。（这一节的命令在首次发布之后补验。）
+推送标签会触发 `.github/workflows/release.yml`：检查版本一致 → 跑 CI → 构建 wheel 和 sdist → 生成 `SHA256SUMS.txt` → 创建 Release（标题是标签名，正文首行是发布日期，其后是更新日志的对应章节）。已发布的标签和 Release 不修改、不删除；要修正就发新的补丁版本。修复用补丁号，兼容的新功能用次版本号，不兼容的改动用主版本号。
 
 提交前运行 `python scripts/check_repo.py`：它检查暂存区里有没有密钥、本机路径、文档和数据文件。它认不出的情况（没有标签的私钥、没有标记键的工具原始输出、标签是 `token` / `api_key` 的值、看起来像占位符的真口令等）列在脚本开头的说明里：检查通过不等于一定没有问题。
 

@@ -773,7 +773,7 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
         say(f"短链接 {len(shorts)} 个：新展开 {new} 个，用缓存 {len(shorts) - len(todo)} 个，失败 {failed} 个"
             + ("（失败的不进缓存，再执行一次会接着试）" if failed else "")
             + (f"，被拒绝 {refused} 个（对方没有给出跳转目标，{keep_days:g} 天内不再问）" if refused else "")
-            + (f"，停下来没有问的 {len(batch) - tried} 个" if links_guard.reason else "")
+            + (f"，停下来没有问的 {len(batch) - tried} 个" if len(batch) > tried else "")
             + (f"，还有 {left} 个没有展开（--max-links {limit}）" if left else ""))
         if links_guard.reason:
             say(links_guard.reason)
