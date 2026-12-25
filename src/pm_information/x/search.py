@@ -225,7 +225,7 @@ class CliGather:
     """本机会话后端取回的东西和经过（x search 和 x collect 共用）。中途出错时，已经取回的还在里面。"""
     items: list = field(default_factory=list)              # Item，按取回顺序，没有去重
     tools: list[str] = field(default_factory=list)         # 实际取回过内容的工具
-    unsupported: list[str] = field(default_factory=list)   # 站内搜索不可用的工具
+    unsupported: list[str] = field(default_factory=list)   # 搜不了的工具：搜索接口返回 404，或者换过去才发现没登录、没连上浏览器
     fallback_accounts: int = 0                             # 走后备时读了几个账号的时间线；0 表示没有走后备
     fallback_ids: set[str] = field(default_factory=set)    # 后备取回的帖子编号
     failures: list[str] = field(default_factory=list)      # 失败的检索词或账号（其余的照常进行）
@@ -259,18 +259,18 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
                notify: Callable[[str], None] | None = None) -> CliGather:
     """逐个检索词搜索 → （搜索不可用时）换工具 → 再不行读后备账号的时间线 → 读 accounts 里的账号。
 
-    限流、超时、未登录会直接抛出（调用方先把 into 里已经取回的写盘）；单个检索词的其他错误记进 failures，继续下一个。
+    限流、超时、登录墙，以及首选工具自己没登录或用不了，会直接抛出（调用方先把 into 里已经取回的写盘）。
+    换过来的工具没登录、没连上浏览器时，只当作它也搜不了，接着往下走：首选工具还能读账号。
+    搜不了、又没有读到后备账号时抛出 NoSearchPath；还有点名的账号可读时不抛，读完它们，检索没有做成记进 failures。
+    单个检索词的其他错误记进 failures，继续下一个。
     accounts 是使用者点名要读的账号：它们的帖子不按关键词过滤，即使同一个账号也写在 fallback_accounts 里。
     同一个账号（不分大小写）一次运行只读一次。
     """
-    from .cli_backend import BackendError, SearchUnsupported
+    from .cli_backend import BackendError, BackendNotInstalled, BackendNotLoggedIn, BackendNotReady, SearchUnsupported
     say = notify or (lambda _msg: None)
-
-    def note_if_empty(account: str, got: list) -> None:    # 0 条是正常结果，但要说一声：看不到和没发帖，工具分不出来
-        if not got:
-            say(f"账号 {account}：没有取回帖子（账号可能受保护、被封或没有近期帖子）")
     order = backend.order()
     tools = list(order)
+    reasons: list[str] = []                                # 每个工具为什么搜不了：写进说明和报错
     pending = list(queries)
     named = {a.lower() for a in accounts}
     read: set[str] = set()                                 # 这次运行已经读过（或试过）时间线的账号
@@ -281,63 +281,82 @@ def gather_cli(backend, queries: list[str], limit: int, *, fallback_accounts: li
         if tool not in into.tools:
             into.tools.append(tool)
 
+    def timeline(account: str, count: int) -> list:
+        """用首选工具读一个账号的最近帖子。0 条是正常结果，但要说清楚是哪一种：工具什么都没给（看不到和没发帖，它分不出来），
+        还是给的全是转推、被跳过了。"""
+        before = backend.stats["retweets_skipped"]
+        got = backend.timeline(order[0], account, count)
+        keep(order[0], got)
+        if not got:
+            retweets = backend.stats["retweets_skipped"] - before
+            say(f"账号 {account}：" + (f"取回的 {retweets} 条都是转推，已跳过" if retweets else
+                                     "没有取回帖子（账号可能受保护、被封或没有近期帖子）"))
+        return got
+
     while pending and tools:
         tool = tools[0]
         for idx, q in enumerate(pending):
             try:
                 got = backend.search(tool, q, limit)
-            except SearchUnsupported:                      # 这个工具的搜索本身不可用：剩下的词不再用它搜
-                into.unsupported.append(tool)
-                tools.pop(0)
-                pending = pending[idx:]
-                if tools:
-                    say(f"{tool} 的站内搜索不可用（返回 404），改用 {tools[0]} 搜索")
-                break
+            except SearchUnsupported:                      # 这个工具的搜索接口本身不可用
+                reason = "返回 404"
+                if len(tools) > 1:
+                    say(f"{tool} 的站内搜索不可用（{reason}），改用 {tools[1]} 搜索")
+            except (BackendNotInstalled, BackendNotLoggedIn, BackendNotReady) as exc:
+                if tool == order[0] or getattr(exc, "restricted", False):
+                    raise                                  # 首选工具自己用不了，或者是账号被锁住了：立刻停
+                reason = exc.brief                         # 换过来的工具没准备好：等于它也搜不了
+                say(f"{tool} 也搜不了：{reason}")
             except BackendError as exc:
                 into.failures.append(f"检索词 {q!r}：{exc}")
                 into.search_failed += 1
                 continue
-            keep(tool, got)
-            into.search_ok += 1
+            else:
+                keep(tool, got)
+                into.search_ok += 1
+                continue
+            into.unsupported.append(tool)                  # 走到这里的都是搜不了：剩下的词不再用它搜
+            reasons.append(f"{tool} {reason}")
+            tools.pop(0)
+            pending = pending[idx:]
+            break
         else:
             pending = []
     if pending:                                            # 装着的工具都搜不了
-        names = "、".join(into.unsupported)
-        if not fallback_accounts:
-            raise NoSearchPath(f"站内搜索不可用（{names} 返回 404），也没有配置后备账号。两种办法："
-                               "在自己的配置里写 [x.cli] fallback_accounts = [\"公开账号\"]；"
-                               "或改用链接清单：pm-info x search --links 链接清单.txt")
-        say(f"站内搜索不可用（{names} 返回 404）。已改为读取 {len(fallback_accounts)} 个账号的最近帖子"
-            "并在本地按关键词过滤：这不是全站搜索")
-        tool = order[0]
+        why = "；".join(reasons)
+        if fallback_accounts:
+            say(f"站内搜索不可用（{why}）。已改为读取 {len(fallback_accounts)} 个账号的最近帖子"
+                "并在本地按关键词过滤：这不是全站搜索")
         for account in fallback_accounts:
             if account.lower() in read:
                 continue
             read.add(account.lower())
             is_named = account.lower() in named
             try:
-                got = backend.timeline(tool, account, max(fallback_limit, account_limit) if is_named else fallback_limit)
+                got = timeline(account, max(fallback_limit, account_limit) if is_named else fallback_limit)
             except BackendError as exc:
                 into.failures.append(f"账号 {account}：{exc}")
                 continue
-            keep(tool, got)
-            note_if_empty(account, got)
             into.fallback_accounts += 1
             if not is_named:                               # 点名的账号顶替的不是搜索结果：不进“要命中检索词才留下”的名单
                 into.fallback_ids |= {i.doc.doc_id for i in got}
-        if not into.fallback_accounts:
-            raise NoSearchPath(f"站内搜索不可用（{names} 返回 404），后备账号也都没读到：{into.failures[-1]}")
+        if not into.fallback_accounts:                     # 没有后备，或者一个都没读到
+            problem = (f"站内搜索不可用（{why}），后备账号也都没读到：{into.failures[-1]}" if fallback_accounts else
+                       f"站内搜索不可用（{why}），也没有配置后备账号。两种办法："
+                       "在自己的配置里写 [x.cli] fallback_accounts = [\"公开账号\"]；"
+                       "或改用链接清单：pm-info x search --links 链接清单.txt")
+            if named <= read:                              # 没有别的可读了
+                raise NoSearchPath(problem)
+            into.failures.append(problem)                  # 点名的账号不靠搜索：照样读完，检索没有做成记进 failures
+            into.search_failed += len(pending)
     for account in accounts:
         if account.lower() in read:
             continue
         read.add(account.lower())
         try:
-            got = backend.timeline(order[0], account, account_limit)
+            timeline(account, account_limit)
         except BackendError as exc:
             into.failures.append(f"账号 {account}：{exc}")
-            continue
-        keep(order[0], got)
-        note_if_empty(account, got)
     return into
 
 

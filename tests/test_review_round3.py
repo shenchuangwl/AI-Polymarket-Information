@@ -519,10 +519,10 @@ def outcome(sub: str, done):
 @pytest.mark.parametrize("sub,done,expected", [
     ("tweets", X.oc_no_tweets(), []),                                             # 66：没有近期帖子，是 0 条
     ("search", X.oc_err("EMPTY_RESULT", "twitter search returned no data"), []),
-    ("search", X.oc_no_extension(), cb.BackendUnavailable),                       # 69：浏览器扩展没连上
-    ("tweets", X.oc_err("ADAPTER_LOAD", "Failed to load adapter module x.js: boom"), cb.BackendUnavailable),
-    ("search", X.oc_err("CONFIG", 'Unknown pipeline step "x" at index 0.'), cb.BackendUnavailable),
-    ("search", X.Completed(78, "", "error: OPENCLI_DAEMON_PORT is not supported\n"), cb.BackendUnavailable),   # 78 可能没有信封
+    ("search", X.oc_no_extension(), cb.BackendNotReady),                       # 69：浏览器扩展没连上
+    ("tweets", X.oc_err("ADAPTER_LOAD", "Failed to load adapter module x.js: boom"), cb.BackendNotReady),
+    ("search", X.oc_err("CONFIG", 'Unknown pipeline step "x" at index 0.'), cb.BackendNotReady),
+    ("search", X.Completed(78, "", "error: OPENCLI_DAEMON_PORT is not supported\n"), cb.BackendNotReady),   # 78 可能没有信封
     ("search", X.oc_err("TIMEOUT", "twitter/search timed out after 60s"), cb.BackendUnavailable),
     ("search", X.oc_err("SESSION_BUSY", "The site session is busy."), cb.BackendUnavailable),
     ("search", X.oc_not_logged_in(), cb.BackendNotLoggedIn),
@@ -600,11 +600,136 @@ def test_an_opencli_search_404_falls_back_like_the_other_tool_does(tmp_path, cap
     assert code == 0 and tools.subs() == [("opencli", "search"), ("opencli", "tweets")] and "不是全站搜索" in out.out
 
 
-def test_switching_to_a_tool_that_is_not_logged_in_explains_why_it_came_up(tmp_path, capsys):
-    """只用 OpenCLI 的人看到“twitter-cli 需要 TWITTER_AUTH_TOKEN”会摸不着头脑：要先说明是 OpenCLI 的搜索不可用、换了工具。"""
-    tools = X.FakeTools(installed=("opencli", "twitter")).on("opencli", "search", X.oc_http(404))
-    code, out = R2.run(["x", "search", "--source", "cli", "--query", "a"], tmp_path, capsys, tools)
-    assert code == 2 and "TWITTER_AUTH_TOKEN" in out.err and "改用 twitter-cli 搜索" in out.out
+# ---------------------------------------------------------------- 换到的另一个工具自己用不了：当作它也搜不了，接着往下走
+
+NOT_LOGGED_IN = X.tw_err("not_authenticated", "Authentication failed (HTTP 401): cookies expired")
+LOGIN_WALL = X.oc_err("LOGIN_WALL", "Server returned HTML instead of JSON (status=200). Likely a login wall, rate limit, or WAF challenge.")
+
+
+def two_tools(first: str, second=None, text: str = HIT) -> X.FakeTools:
+    """两个工具都装着：first 在前，它的站内搜索返回 404、账号时间线正常（Polymarket 的帖子是 PID，别的账号是 PID2）；
+    另一个工具搜索时给出 second。"""
+    def tweets(argv, env):
+        return X.out([R2.recent(PID if argv[3] == "Polymarket" else PID2, text, author=argv[3])])
+
+    def user_posts(argv, env):
+        return X.tw_ok([R2.tw_recent(PID if argv[2] == "Polymarket" else PID2, text, argv[2])])
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach(first))
+    if first == "opencli":
+        tools.on("opencli", "search", X.oc_http(404)).on("opencli", "tweets", tweets)
+        return tools.on("twitter", "search", *([second] if second is not None else []))
+    return tools.on("twitter", "search", X.tw_err()).on("twitter", "user-posts", user_posts).on("opencli", "search", second)
+
+
+@pytest.mark.parametrize("first,second,why", [
+    ("opencli", None, "没有登录"),                                                 # twitter-cli 没有 Cookie：进程都没启动
+    ("opencli", NOT_LOGGED_IN, "没有登录"),                                        # Cookie 失效
+    ("twitter-cli", X.oc_not_logged_in(), "没有登录"),
+    ("twitter-cli", X.oc_no_extension(), "浏览器扩展没连上"),                        # 例如夜里的 cron：浏览器没开
+    ("twitter-cli", X.oc_err("ADAPTER_LOAD", "Failed to load adapter module"), "适配器没加载"),
+    ("twitter-cli", X.Completed(78, "", "OpenCLI requires Node.js >= 20.0.0.\n"), "适配器没加载"),
+])
+def test_a_second_tool_that_cannot_be_used_counts_as_unable_to_search(tmp_path, capsys, monkeypatch, first, second, why):
+    """首选工具搜索 404，换到的工具没登录、浏览器没开：以前整条命令当场中止，后备账号和点名账号都不读，一个文件也不写。"""
+    if second is not None:
+        R2.with_cookies(monkeypatch)
+    other = "twitter-cli" if first == "opencli" else "opencli"
+    exe, reading = {"opencli": ("opencli", "tweets"), "twitter-cli": ("twitter", "user-posts")}[first]
+    searches = [(exe, "search")] + ([("opencli" if other == "opencli" else "twitter", "search")] if second is not None else [])
+    tools = two_tools(first, second)
+    code, out = R2.run(["x", "collect", "--query", "a", "--query", "b", "--account", "Named_One"], tmp_path, capsys, tools)
+    assert code == 0 and out.err == "", out.err
+    assert tools.subs()[1:] == searches + [(exe, reading)] * 2      # 每个工具只试一次，不是每个检索词都再试
+    assert [a[3] if exe == "opencli" else a[2] for a in tools.calls[-2:]] == ["Polymarket", "Named_One"]
+    line = next(x for x in out.out.splitlines() if x.startswith(f"{other} ") and "也搜不了" in x)
+    assert why in line and "404" not in line and "已停止" not in line
+    reason = next(x for x in out.out.splitlines() if "不是全站搜索" in x)
+    assert f"{first} 返回 404" in reason and f"{other} " in reason and why in reason
+    digest, summary = R2.load(tmp_path, "digest.json"), R2.load(tmp_path, "collect_summary.json")
+    assert {e["post_id"] for e in digest["items"]} == {PID, PID2} and digest["aborted"] == ""
+    assert digest["mode"] == "timeline_fallback" and "不是全站搜索" in head_of(tmp_path)
+    assert summary["search_unsupported"] == [first, other] and summary["tools"] == [first]
+    code, out = R2.run(["x", "search", "--source", "cli", "--query", "polymarket btc 5min", "--query", "b"], tmp_path / "s", capsys,
+                       two_tools(first, second))
+    assert code == 0 and "不是全站搜索" in out.out and "命中关键词 1 条" in out.out, out.err
+    assert {r["source"] for r in R2.read_csv(tmp_path / "s" / "out" / "x" / "search_results.csv")} == {f"cli:{first}:{reading}"}
+
+
+@pytest.mark.parametrize("first,second,code,word", [
+    ("twitter-cli", X.oc_http(429), 3, "限流"), ("twitter-cli", X.timeout_error(), 3, "没有返回"),
+    ("twitter-cli", LOGIN_WALL, 3, "登录墙"), ("twitter-cli", X.oc_http(503), 3, "服务端"),
+    ("opencli", X.tw_err("rate_limited", "Too Many Requests"), 3, "限流"),
+    ("opencli", X.tw_err("api_error", "Your account is suspended and is not permitted to access this feature"), 2, "封禁"),
+])
+def test_a_second_tool_that_is_limited_or_locked_out_still_stops_the_run(tmp_path, capsys, monkeypatch, first, second, code, word):
+    """钉住已有行为：限流、超时、登录墙、账号被锁说的是账号或对方，不是这个工具没准备好：立刻停，不换回首选工具接着读（是同一个账号）。"""
+    R2.with_cookies(monkeypatch)
+    tools = two_tools(first, second)
+    got, out = R2.run(["x", "collect", "--query", "a", "--query", "b", "--account", "Named_One"], tmp_path, capsys, tools)
+    assert got == code and word in out.err and "不是全站搜索" not in out.out
+    assert [sub for _, sub in tools.subs()] == ["doctor", "search", "search"]
+
+
+def test_the_preferred_tool_not_being_logged_in_is_still_exit_2(tmp_path, capsys, monkeypatch):
+    """钉住已有行为：首选工具自己没登录是使用者要先解决的问题，不会悄悄换另一个工具。"""
+    R2.with_cookies(monkeypatch)
+    tools = X.FakeTools().on("agent-reach", "doctor", X.agent_reach("OpenCLI")).on("opencli", "search", X.oc_not_logged_in())
+    code, out = R2.run(["x", "collect", "--query", "a", "--account", "Named_One"], tmp_path, capsys, tools)
+    assert code == 2 and "没有登录" in out.err and tools.subs() == [("agent-reach", "doctor"), ("opencli", "search")]
+
+
+def test_a_second_tool_whose_session_ends_half_way_keeps_what_it_found(tmp_path, capsys, monkeypatch):
+    R2.with_cookies(monkeypatch)
+    tools = two_tools("opencli").on("twitter", "search", X.tw_ok([R2.tw_recent(PID3, "Polymarket BTC 5min found by search")]), NOT_LOGGED_IN)
+    code, out = R2.run(["x", "collect", "--query", "a", "--query", "b", "--query", "c"], tmp_path, capsys, tools)
+    assert code == 0 and tools.subs()[1:] == [("opencli", "search")] + [("twitter", "search")] * 2 + [("opencli", "tweets")]
+    digest = R2.load(tmp_path, "digest.json")
+    assert {e["post_id"] for e in digest["items"]} == {PID, PID3} and digest["mode"] == "timeline_fallback" and digest["search_ok"] == 1
+
+
+def test_without_fallback_accounts_the_error_names_each_tools_own_reason(tmp_path, capsys):
+    code, out = R2.run(["x", "search", "--source", "cli", "--query", "a"], tmp_path, capsys, two_tools("opencli"),
+                       cfg="[x.cli]\nfallback_accounts = []\n")
+    assert code == 3 and "fallback_accounts" in out.err
+    assert "opencli 返回 404" in out.err and "twitter-cli 没有登录" in out.err and "twitter-cli 返回 404" not in out.err
+
+
+@pytest.mark.parametrize("installed", [("opencli",), ("opencli", "twitter")])
+@pytest.mark.parametrize("cfg,unreadable", [("[x.cli]\nfallback_accounts = []\n", ""), (None, "Polymarket")])
+def test_named_accounts_do_not_depend_on_the_fallback_accounts(tmp_path, capsys, installed, cfg, unreadable):
+    """没有配置后备账号，或者后备账号读不到：点名的账号照样能读。1.1.0 会读完并写出清单（退出码 4），这个分支一度什么都不写。"""
+    def tweets(argv, env):
+        return X.Completed(0, "<html>changed</html>", "") if argv[3] == unreadable else X.out([R2.recent(PID2, author=argv[3])])
+    tools = X.FakeTools(installed=installed).on("opencli", "search", X.oc_http(404)).on("opencli", "tweets", tweets)
+    code, out = R2.run(["x", "collect", "--query", "a", "--query", "b", "--account", "Named_One"], tmp_path, capsys, tools, cfg=cfg)
+    assert code == 4 and "站内搜索不可用" in out.err and "不是全站搜索" in out.err, out.err
+    digest = R2.load(tmp_path, "digest.json")
+    assert [e["post_id"] for e in digest["items"]] == [PID2] and "不是全站搜索" in head_of(tmp_path)
+    assert (digest["mode"], digest["search_ok"], digest["search_failed"], digest["aborted"]) == ("accounts_only", 0, 2, "")
+    (tmp_path / "none").mkdir()
+    code, out = R2.run(["x", "collect", "--query", "a", "--query", "b"], tmp_path / "none", capsys, tools, cfg=cfg)
+    assert code == 3 and not (tmp_path / "none" / "out").exists()      # 没有点名的账号：照旧，一条都没有就是接口不可用
+
+
+def test_an_account_whose_recent_posts_are_all_retweets_is_not_called_empty(tmp_path, capsys):
+    """帖子取回来了，是程序自己跳过了转推：以前说成“没有取回帖子（账号可能受保护、被封或没有近期帖子）”。"""
+    retweets = [R2.recent(PID2, "RT @other: hello", author="busy_user"), R2.recent(PID3, "RT @other_2: hi", author="busy_user")]
+    tools = opencli(X.out([R2.recent(PID)])).on("opencli", "tweets", X.out(retweets), X.oc_no_tweets("quiet_user"),
+                                                X.out(retweets + [R2.recent("1900000000000000104", author="mixed_user")]))
+    code, out = R2.run(["x", "collect", "--query", "a", "--account", "busy_user", "--account", "quiet_user", "--account", "mixed_user"],
+                       tmp_path, capsys, tools)
+    notes = [x for x in out.out.splitlines() if x.startswith("账号 ")]
+    assert code == 0 and len(notes) == 2                   # 有自己写的帖子的账号，不用提示
+    assert "busy_user" in notes[0] and "2 条" in notes[0] and "转推" in notes[0] and "受保护" not in notes[0]
+    assert "quiet_user" in notes[1] and "可能受保护、被封或没有近期帖子" in notes[1] and "转推" not in notes[1]
+
+
+def test_readme_says_what_happens_when_the_second_tool_cannot_be_used():
+    part = README.split("**站内搜索不可用时。**")[1].split("**完整度。**")[0]
+    for phrase in ("当作它也搜不了", "没登录", "浏览器扩展没连上", "仍然立刻停", "首选工具自己没登录", "退出码 2", "点名"):
+        assert phrase in part, phrase
+    table = README.split("**OpenCLI 出错时。**")[1].split("**已知限制")[0]
+    assert "换过来的" in table                               # 对照表里“立刻停”的两行，对换过来的工具不成立
 
 
 def test_a_plain_link_post_gets_no_false_tool_error(tmp_path, capsys):

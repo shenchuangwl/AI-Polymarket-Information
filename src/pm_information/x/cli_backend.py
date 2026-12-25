@@ -95,11 +95,16 @@ class BackendSetupError(Exception):
 
 
 class BackendNotInstalled(BackendSetupError):
-    pass
+    brief = "没有安装"                                      # brief：一句话的原因，换工具搜索时写进说明
 
 
 class BackendNotLoggedIn(BackendSetupError):
-    pass
+    """没有登录，或会话已失效。restricted：登录着，但这个账号自己被封禁、锁定或受限（换个工具也还是它）。"""
+    brief = "没有登录或会话已失效"
+
+    def __init__(self, message: str, restricted: bool = False):
+        super().__init__(message)
+        self.restricted = restricted
 
 
 class InvalidArgument(BackendSetupError):
@@ -111,8 +116,13 @@ class CallLimitExceeded(BackendSetupError):
 
 
 class BackendUnavailable(NetworkError):
-    """超时、限流（429）、登录墙、5xx、工具报网络错误、opencli 的浏览器扩展没连上（退出码 3）。
-    遇到就停，不重试，也不换工具（是同一个账号）。"""
+    """超时、限流（429）、登录墙、5xx、工具报网络错误（退出码 3）。遇到就停，不重试，也不换工具（是同一个账号）。"""
+
+
+class BackendNotReady(BackendUnavailable):
+    """工具自己还没准备好：opencli 的浏览器扩展没连上、适配器没加载、配置不对。与账号和对方无关。
+    首选工具这样时照样立刻停；检索时换过来的另一个工具这样时，只当作它也搜不了（见 search.gather_cli）。"""
+    brief = "浏览器扩展没连上或适配器没加载"
 
 
 class SearchUnsupported(Exception):
@@ -360,7 +370,7 @@ def _classify(tool: str, sub: str, code: str, message: str) -> Exception:
     if _has(low, "429", status=status) or re.search(r"rate.?limit|too many requests", low):
         return BackendUnavailable(f"被限流了，已停止（不重试、不换工具）。{detail}")
     if _OWN_ACCOUNT.search(low):
-        return BackendNotLoggedIn(f"{tool} 报告登录的账号被封禁、锁定或受限，读不了内容。{detail}")
+        return BackendNotLoggedIn(f"{tool} 报告登录的账号被封禁、锁定或受限，读不了内容。{detail}", restricted=True)
     if reading and re.search(r"protected|not authorized to view|suspended|withheld", low):
         return PostMissing("unavailable", f"{tool} 报告这条帖子受保护或不可见")
     if _has(low, "401", "403", status=status) or re.search(
@@ -426,7 +436,7 @@ def _opencli_failure(sub: str, done: Completed) -> Exception | None:
     if code == "EMPTY_RESULT" and done.returncode == 66 and sub in ("search", "tweets"):
         return None
     if done.returncode in (69, 78) or code in ("BROWSER_CONNECT", "ADAPTER_LOAD", "CONFIG"):
-        return BackendUnavailable(f"opencli 现在用不了（{seen}），已停止：浏览器扩展没连上或适配器没加载，先运行 pm-info doctor")
+        return BackendNotReady(f"opencli 现在用不了（{seen}），已停止：{BackendNotReady.brief}，先运行 pm-info doctor")
     if http == "429" or re.search(r"rate.?limit exceeded|too many requests", message):
         return BackendUnavailable(f"opencli {sub} 被限流了，已停止（不重试、不换工具）。{seen}")
     if code == "LOGIN_WALL":
