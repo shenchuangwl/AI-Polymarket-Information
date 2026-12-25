@@ -197,7 +197,7 @@ https://x.com/sample_user/status/1900000000000000101
 已保存。保存位置：out/store/docs/1900000000000000101.md
 ```
 
-- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。检索到一半遇到限流、超时、按 Ctrl-C、收到 SIGTERM 或出现预料之外的错误时，已取回的先写进结果表再退出，标准错误里写明做完了几次检索（搜到 0 条也算）和“结果不完整”；重新执行会从头开始。
+- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。检索到一半遇到限流、超时、按 Ctrl-C、收到 SIGTERM 或出现预料之外的错误时，标准错误里写明做完了几次检索（搜到 0 条也算）；已取回的先写进结果表再退出，并写明“结果不完整”。重新执行会从头开始。
 - 想检索得更宽：发给 X 的检索词可以和本地关键词不同，在配置的 `[x.cli.remote_queries]` 里按周期各写一组（例如 `"5m" = ["polymarket 5min", "polymarket 5 minute"]`）；本地过滤仍按 `x.keywords`。检索词原样交给工具，X 的搜索运算符（`OR`、`since:` 等）是否生效取决于工具，没有验证。检索词不能以 `-` 开头，不能含控制字符（换行、制表符等），最长 500 个字符。
 - `x save --adapter cli`：读一条帖子。工具带回会话里最多 20 条（回复帖前面可能排着上级帖），本工具只保存编号对得上的那一条；一条都对不上时报错，什么也不存。帖子是长文时会再调用一次读长文正文：判断依据是正文只有一个短链接且没有媒体，或展开的链接指向长文（只认 x.com / twitter.com 上的长文地址，别的网站路径里有 `/article/` 不算）；给的就是长文地址（`https://x.com/<用户>/article/<编号>`）时一定会读。`--thread` 在这个适配器下暂不支持。
 
@@ -530,7 +530,7 @@ requirements = "my_requirements.toml"
 | `out/wallets/wallet_leads.txt`、`profile_links.csv`、`link_cache.json` | 去重后的钱包地址（每行一个）；每个个人主页的查询结果（`profile_url, handle, wallet, status, short_link, source_url`）；短链接和用户名的查询缓存（`failed` 一栏是上次没有问成的名单，`own_fault` 一栏是其中看得出是条目自己有问题的，见“使用场景 8”） |
 | `out/github/` | 候选清单、原始采集记录（`raw/`）、评估结果和报告（见上文） |
 
-几条命令可以同时执行，写同一个输出目录（例如定时采集还没做完，又手工执行 `x batch`）：`manifest.json` 和 `notion_state.json` 是加了文件锁再改的，谁的条目都不会丢。锁文件 `out/store/.lock` 是空的，不用管；进程结束或被杀掉，锁自动放开。其他文件都是整份重写，写到同一个文件时留下后写完的那一份，要都留就用 `--out` 分开写。下面几种仍然不要同时执行：
+几条命令可以同时执行，写同一个输出目录（例如定时采集还没做完，又手工执行 `x batch`）：资料库（正文、`manifest.json` 和 `notion_state.json`）是加了文件锁再改的，谁的条目都不会丢。锁文件 `out/store/.lock` 是空的，不用管；进程结束或被杀掉，锁自动放开。`out/store/` 以外的文件每次整份重写，写到同一个文件时留下后写完的那一份，要都留就用 `--out` 分开写。下面几种仍然不要同时执行：
 
 - 用到登录会话的命令（`x search --source cli`、`x collect`、`x save --adapter cli`）：调用间隔是每条命令各算各的，见“使用场景 5”。
 - 两条带 `--expand-links` 或 `--resolve-profiles` 的 `wallets export`：同样的条目会各问一遍，`link_cache.json` 只留后写完的那一份。
