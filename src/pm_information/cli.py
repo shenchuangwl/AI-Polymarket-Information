@@ -744,7 +744,7 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
     todo = [u for u in shorts if u not in links_cache]
     batch = todo[:limit]
     links_guard, names_guard = wallets_mod.AskGuard("展开短链接"), wallets_mod.AskGuard("查用户名")
-    new = refused = failed = tried = asked = unasked = 0
+    new = refused = failed = tried = asked = unasked = refused_names = 0
     last_error = lookup_error = ""
     found: dict[str, dict] = {}
     counts = {"resolved": 0, "not_found": 0, "ambiguous": 0, "refused": 0, "failed": 0}
@@ -811,6 +811,7 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
                         wallet, status, lookup_error = None, "failed", str(exc)
                         names_guard.failed(exc)
                     hit = {"wallet": wallet or "", "status": status, "checked_at": now_iso()}
+                    refused_names += status == "refused"
                     if status != "failed":                 # 查询失败的不进缓存，再执行一次会接着查
                         handles_cache[key] = hit
                         remember()
@@ -849,6 +850,10 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
     say(f"钱包线索 {len(unique)} 个（正文里写明的 {by_via['text']}，主页链接里带地址的 {by_via['link']}，按用户名查到的 "
         f"{by_via['profile']}；同一个钱包可能有几种来源）。文件：{folder / 'wallet_leads.csv'}（另有 wallet_leads.txt、"
         "profile_links.csv）")
+    for what, n, said_no in (("短链接", tried, refused), ("用户名", asked, refused_names)):
+        if n >= wallets_mod.STOP_AFTER and said_no == n:   # 不影响退出码，但要说出来：可能不是条目的问题
+            say(f"注意：这次新问的 {n} 个{what}全部被拒绝，可能是对方在拦截，或者接口改了格式。它们 {keep_days:g} 天内不会再问；"
+                f"要提前重问，删掉 {cache_path} 里 status 是 refused 的条目", err=True)
     # 结果文件都写出之后再报错。中途停下来的，前面成功过多少都是对方不可用（退出码 3）；没有停下来的，
     # 这次新问的全部失败才是；只有一部分失败、或者只是被拒绝了几条，照常结束
     if links_guard.reason or names_guard.reason:

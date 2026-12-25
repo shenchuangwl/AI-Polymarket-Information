@@ -106,6 +106,23 @@ def test_a_link_that_is_always_refused_is_remembered_for_a_while_and_does_not_fa
     assert code == 0 and R2.leads_txt(tmp_path) == [W2]
 
 
+@pytest.mark.parametrize("docs,flag,what", [(R2.many_links(5), "--expand-links", "短链接"), (handles(5), "--resolve-profiles", "用户名")])
+def test_everything_being_refused_is_pointed_out(tmp_path, capsys, docs, flag, what):
+    """对每一个都回拦截页，或者接口改了格式：按规则都记成 refused、退出码 0，但不能不声不响地几天不再问。"""
+    TW.fill_store(tmp_path, docs)
+    code, out = export(tmp_path, capsys, Asked(lambda n, req: httpx.Response(200, text="<html>blocked</html>")), flag)
+    assert code == 0 and f"5 个{what}全部被拒绝" in out.err and "link_cache.json" in out.err
+    code, out = export(tmp_path, capsys, Asked(lambda n, req: httpx.Response(200)), flag)
+    assert code == 0 and out.err == ""                     # 第二次都用缓存，没有新问的：不重复提醒
+
+
+def test_a_few_refusals_among_answers_are_not_pointed_out(tmp_path, capsys):
+    TW.fill_store(tmp_path, R2.many_links(5))
+    world = Asked(lambda n, req: to_profile(n, req) if n == 3 else httpx.Response(200, text="<html>unsafe</html>"))
+    code, out = export(tmp_path, capsys, world, "--expand-links")
+    assert code == 0 and "被拒绝 4 个" in out.out and out.err == ""
+
+
 def test_cached_refusals_are_validated_like_the_other_negative_results(tmp_path):
     fresh, old, future = R2.days_ago(1), R2.days_ago(8), R2.days_ago(-3)
     path = tmp_path / "link_cache.json"
@@ -410,7 +427,8 @@ def terminate_while_busy(tmp_path, command: str) -> tuple[int, str, int]:
     """启动真实的子进程，等它卡在第三方工具或网络上，发 SIGTERM。返回（退出码，标准错误，它启动的工具进程号）。"""
     script, flag = tmp_path / "child.py", tmp_path / "busy"
     script.write_text(CHILD, encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(TC.ROOT / "src"), str(TC.ROOT / "tests")]),
+    paths = [str(TC.ROOT / "src"), str(TC.ROOT / "tests"), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths)),
            "PM_INFO_NO_DOTENV": "1", "PM_INFO_NO_AGENT_REACH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     child = subprocess.Popen([sys.executable, "-B", str(script), str(tmp_path), str(flag), command], cwd=tmp_path, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
