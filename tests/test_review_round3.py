@@ -21,6 +21,7 @@ import test_review_round2 as R2
 import test_wallet_leads as TW
 from fixtures import xcli as X
 from pm_information import cli, wallets
+from pm_information.log import redact, register_secret
 from pm_information.x import cli_backend as cb
 from pm_information.x import collect as xc
 
@@ -645,3 +646,131 @@ def test_readme_describes_the_real_error_shapes_and_the_tools_own_retries():
         assert phrase in part, phrase
     table = README.split("## 故障排查")[1].split("## 最佳实践")[0]
     assert "浏览器扩展没连上或适配器没加载" in table and "接口返回 404" in table
+
+
+# ================================================================ 8 子进程的环境：两张名单
+
+MUST_DROP = [
+    "PK", "pk", "BOT_PK", "PRIVATEKEY", "WALLET_PRIVATE_KEY", "WALLET_KEY", "SIGNER_KEY", "ENCRYPTION_KEY", "JWT_SIGNING_KEY",
+    "ETHERSCAN_KEY", "ETHERSCAN_API_KEY", "OPENAI_APIKEY", "CLOB_API_KEY", "CLOB_SECRET", "CLOB_PASS_PHRASE", "POLY_PASSPHRASE",
+    "MNEMONIC", "SEED_PHRASE", "WALLET_SEED", "SMTP_PASS", "DB_PASS", "DB_PASSWORD", "MYSQL_PASSWD", "DATABASE_URL", "SENTRY_DSN",
+    "SLACK_WEBHOOK_URL", "SESSION_COOKIE", "GOOGLE_APPLICATION_CREDENTIALS", "AWS_SECRET_ACCESS_KEY", "HF_TOKEN",
+    "X_BEARER_TOKEN", "NOTION_TOKEN", "NOTION_PARENT_ID", "GITHUB_TOKEN", "GH_TOKEN"]
+MUST_KEEP = [
+    "HOME", "PATH", "USER", "SHELL", "TMPDIR", "TZ", "LANG", "LC_ALL", "LC_MESSAGES", "DISPLAY", "WAYLAND_DISPLAY",
+    "XAUTHORITY", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL",                    # 读浏览器登录信息、钥匙串
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy",
+    "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NVM_DIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "OPENCLI_CONFIG_DIR", "OPENCLI_CACHE_DIR", "OPENCLI_DAEMON_PORT", "OPENCLI_PROFILE", "OPENCLI_CDP_ENDPOINT", "OPENCLI_WINDOW",
+    "TWITTER_PROXY", "TWITTER_BROWSER", "TWITTER_CHROME_PROFILE", "KEYBOARD_LAYOUT", "MONKEY_BUSINESS", "COMPASS_HOME"]
+
+
+def test_the_two_lists_of_environment_names():
+    """必须滤掉的和必须保留的：后一张里有两个工具实际读取的变量，漏掉一个工具就可能跑不起来。"""
+    for tool in ("opencli", "twitter-cli", "agent-reach"):
+        env = cb.child_env({n: "fake" for n in MUST_DROP + MUST_KEEP}, tool)
+        assert [n for n in MUST_DROP if n in env] == [] and [n for n in MUST_KEEP if n not in env] == []
+
+
+def test_trading_secrets_in_a_dotenv_file_do_not_reach_the_tool(tmp_path, capsys, monkeypatch):
+    names = ("PK", "CLOB_PASS_PHRASE", "MNEMONIC", "CLOB_SECRET")
+    for name in names:                                     # 先登记再删掉：测试结束时，从 .env 读进来的变量会被清掉
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    monkeypatch.delenv("PM_INFO_NO_DOTENV")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("".join(f"{n}=fakefakefake\n" for n in names) + "HARMLESS_SETTING=1\n", encoding="utf-8")
+    monkeypatch.setenv("HARMLESS_SETTING", "x")
+    monkeypatch.delenv("HARMLESS_SETTING")
+    tools = opencli(X.out([]))
+    assert R2.run(["x", "search", "--source", "cli", "--query", "a"], tmp_path, capsys, tools)[0] == 0
+    assert tools.envs[-1]["HARMLESS_SETTING"] == "1" and not set(names) & set(tools.envs[-1])
+
+
+def test_readme_lists_the_same_words_as_the_code():
+    line = next(x for x in README.splitlines() if x.startswith("- 这两个值只放进 twitter-cli 子进程的环境变量"))
+    for word in (*cb.SENSITIVE_WORDS, "_KEY", "_PASS", "_PK", "PK", "XAUTHORITY", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"):
+        assert f"`{word}`" in line, word
+
+
+# ================================================================ 9 脱敏：耗时和写法
+
+VALUE = "c0ffee1234" * 4                                   # 只在这里用的假值：没有登记成密钥，只能靠写法认出来
+
+
+@pytest.mark.parametrize("template", [
+    "twitter --auth-token {v} --json", "--ct0 {v}", '--ct0 "{v}"', "--ct0\t{v}", "TWITTER_CT0 {v}", "x-csrf-token {v}",
+    "('ct0', '{v}')", '["auth_token", "{v}"]', "[('cookie', 'auth_token={v}; ct0={v}')]", "('x-csrf-token' , '{v}')",
+    ".x.com\tTRUE\t/\tTRUE\t1790000000\tauth_token\t{v}", "ct0\t{v}", "url?c=ct0%3D{v}%3B%20lang%3Den",
+    '{{"name":"ct0","value":"{v}"}}', '{{"name": "auth_token", "path": "/", "value": "{v}"}}',
+    '[{{"value": "{v}", "httpOnly": true, "name": "ct0"}}]', "{{'name': 'ct0', 'value': '{v}'}}",
+    '{{\n  "name": "ct0",\n  "value": "{v}"\n}}',
+])
+def test_cookie_spellings_without_an_equals_sign_are_redacted(template):
+    out = redact(template.format(v=VALUE))
+    assert VALUE not in out and VALUE[:10] not in out and "***" in out
+
+
+@pytest.mark.parametrize("name", ["a" * 200 + "token", "token" + "b" * 200, "x_" * 90 + "ct0" + "_y" * 90, "a.b-c_" * 40 + "secret"])
+@pytest.mark.parametrize("quote", ["", '"', "'"])
+def test_values_behind_very_long_key_names_are_still_redacted(name, quote):
+    """钉住已有行为：给键名限长的话，超长的键名会从中间开始匹配，后面的值就漏出来了。"""
+    out = redact(f"{quote}{name}{quote}: {quote}{VALUE}{quote} and then page=3")
+    assert VALUE[:10] not in out and out.endswith("page=3")
+
+
+def test_ordinary_text_about_tokens_is_left_alone():
+    """钉住已有行为：新认的几种写法不能把说明文字、键名的清单、合约地址遮掉。"""
+    for text in ("auth_token 和 ct0 是浏览器里两个 Cookie 的名字，`--ct0 值` 这样传", "missing keys: ['access_token', 'refresh_token']",
+                 "auth_token authentication-required", "token 0x4d97dcd97ec945f40cf65f87097ace5ea0476045", "the token expired at 10:30",
+                 '{"name": "guest_id", "value": "v1-1790000000"}', "('page', 'number-12345678')", "https://x.com/a/status/1900000000000000101"):
+        assert redact(text) == text
+
+
+def test_our_own_messages_are_not_changed_by_redaction():
+    """钉住已有行为：程序自己写给使用者看的文字，过一遍脱敏后一个字都不变。"""
+    import ast
+    changed = []
+    for path in sorted((TC.ROOT / "src" / "pm_information").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}          # 说明字符串里会举密钥写法的例子
+        for node in ast.walk(tree):
+            if isinstance(node, ast.JoinedStr):
+                text = "".join(v.value if isinstance(v, ast.Constant) else "…" for v in node.values)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+                text = node.value
+            else:
+                continue
+            if any("\u4e00" <= ch <= "\u9fff" for ch in text) and redact(text) != text:
+                changed.append(f"{path.name}:{node.lineno}: {text[:80]}")
+    assert changed == []
+
+
+@pytest.mark.parametrize("unit", [
+    "ab.cd.ef.", "word-", "a_b_", "token.", "token-ct0_", "tokenab", "ct0 ", "ct0\t", "auth_token  ", "--ct0 ab ", "token=", "token: ",
+    "'token', ", "('ct0', ", '"name":"ct0",', '"value":"x",', '"value": "1", "name": ', "bearer ", "authorization: ", "x://a:", "a://b:c",
+    "ct0%3D", "'", '"', " ", "a", "token" + " " * 500, "=:=:"])
+def test_redaction_time_does_not_explode_with_length(unit):
+    """以前 16,000 个字符的“ab.cd.ef.”要 13.9 秒；“token.token.”那样的长度翻倍，耗时变成 8 倍。"""
+    for length, limit in ((1000, 0.25), (16000, 1.0)):     # 先用短的试：真的退化了就在这里失败，不会卡很久
+        text = (unit * length)[:length]
+        start = time.perf_counter()
+        redact(text)
+        assert time.perf_counter() - start < limit, (unit, length)
+
+
+def test_a_huge_tool_message_is_cut_before_and_after_redaction():
+    huge = ("ab.cd.ef." * 4000)[:16000]
+    start = time.perf_counter()
+    text = str(cb._classify("opencli", "search", "", huge))
+    assert time.perf_counter() - start < 1 and len(text) < 300
+
+
+def test_cutting_a_huge_message_never_splits_a_registered_secret():
+    """钉住已有行为：先截到 4,000 再脱敏的话，正好跨在 4,000 上的密钥只剩前半截，不再等于登记过的值；前面的又都换成了 ***，
+    这半截会挪进最后显示的 200 个字符里。"""
+    secret = "9d1e7f3a5b" * 16
+    register_secret(secret)
+    for lead in range(0, 165, 7):                          # 让截断点落在密钥的不同位置
+        text = str(cb._classify("twitter-cli", "search", "api_error", "x" * lead + " " + (secret + " ") * 40))
+        assert secret[:8] not in text and "***" in text

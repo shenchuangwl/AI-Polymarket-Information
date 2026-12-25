@@ -214,7 +214,7 @@ https://x.com/sample_user/status/1900000000000000101
 
 - OpenCLI 用的是浏览器里的登录态。本工具不读取、不传递任何 Cookie。
 - twitter-cli 需要 `TWITTER_AUTH_TOKEN` 和 `TWITTER_CT0`。先看环境变量（含 `.env`），两个都有就用；否则读 `~/.agent-reach/config.yaml` 里 `twitter_auth_token`、`twitter_ct0` 两行，别的内容不读。设了 `PM_INFO_NO_AGENT_REACH=1` 或 `PM_INFO_NO_DOTENV=1` 时不读这个文件。
-- 这两个值只放进 twitter-cli 子进程的环境变量：不进命令行，不写文件，不写日志。启动第三方工具时，子进程的环境里去掉了本项目的其他令牌（`X_BEARER_TOKEN`、`NOTION_TOKEN`、`NOTION_PARENT_ID`、`GITHUB_TOKEN`、`GH_TOKEN`），以及名字里带 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`COOKIE`、`CREDENTIAL`、`API_KEY`、`APIKEY`、`PRIVATE_KEY` 的变量（不分大小写，例如 `.env` 里别的项目的密钥）。其余环境变量（`HOME`、`PATH`、代理设置等）照常传给工具，它们要靠这些才能运行；名字里不带上面这些词的密钥变量认不出来，仍会传过去。
+- 这两个值只放进 twitter-cli 子进程的环境变量：不进命令行，不写文件，不写日志。启动第三方工具时，子进程的环境里去掉了本项目的其他令牌（`X_BEARER_TOKEN`、`NOTION_TOKEN`、`NOTION_PARENT_ID`、`GITHUB_TOKEN`、`GH_TOKEN`），以及名字看起来像密钥的变量（不分大小写，例如 `.env` 里别的项目的密钥）：名字里带 `TOKEN`、`SECRET`、`PASSWORD`、`PASSWD`、`PASSPHRASE`、`PASS_PHRASE`、`COOKIE`、`CREDENTIAL`、`API_KEY`、`APIKEY`、`PRIVATE_KEY`、`PRIVATEKEY`、`MNEMONIC`、`SEED`、`WEBHOOK`、`DSN`、`DATABASE_URL` 的，以 `_KEY`、`_PASS`、`_PK` 结尾的，和名字就是 `PK` 的。其余环境变量照常传给工具，它们要靠这些才能运行：`HOME`、`PATH`、代理设置，以及读浏览器登录信息和钥匙串要用的 `XAUTHORITY`、`SSH_AUTH_SOCK`、`DBUS_SESSION_BUS_ADDRESS` 等。名字不符合上面这些写法的密钥变量认不出来，仍会传过去。
 
 **保护账号的四个限制。** 相邻两次调用间隔 6 秒（`x.cli.min_interval_seconds`，不能低于 2）；一条命令最多调用 30 次（`x.cli.max_calls_per_run`），算下来会超过就拒绝执行；本程序对任何失败都不自动重试；全程串行。这两个数和 `x.cli.timeout_seconds` 写成 `nan`、`inf`、负数或低于下限时报配置错误（退出码 2），不会带着失效的间隔去执行。遇到限流（429）、登录墙、超时或浏览器扩展没连上立刻停，已经取回的先写盘，不换另一个工具（是同一个账号）。
 

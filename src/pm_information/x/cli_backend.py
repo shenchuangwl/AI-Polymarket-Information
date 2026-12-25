@@ -42,8 +42,13 @@ TOOLS = {"opencli": "opencli", "twitter-cli": "twitter", "agent-reach": "agent-r
 BACKENDS = ("opencli", "twitter-cli")
 COOKIE_VARS = {"twitter_auth_token": "TWITTER_AUTH_TOKEN", "twitter_ct0": "TWITTER_CT0"}   # 文件里的键 → 环境变量
 STRIPPED_VARS = ("X_BEARER_TOKEN", "NOTION_TOKEN", "NOTION_PARENT_ID", "GITHUB_TOKEN", "GH_TOKEN")
-# 名字里带这些词的环境变量（不分大小写）也不传给第三方工具：.env 里别的项目的密钥、云服务的凭据等
-SENSITIVE_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|COOKIE|CREDENTIAL|API_KEY|APIKEY|PRIVATE_KEY", re.I)
+# 名字里带这些词的环境变量（不分大小写）也不传给第三方工具：.env 里别的项目的密钥、云服务的凭据等。
+# 另外两种：以 _KEY、_PASS、_PK 结尾的，和名字就是 PK 的（交易脚本常这样放私钥）
+SENSITIVE_WORDS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "PASS_PHRASE", "COOKIE", "CREDENTIAL", "API_KEY", "APIKEY",
+                   "PRIVATE_KEY", "PRIVATEKEY", "MNEMONIC", "SEED", "WEBHOOK", "DSN", "DATABASE_URL")
+SENSITIVE_NAME = re.compile("|".join(SENSITIVE_WORDS) + r"|_(?:KEY|PASS|PK)$|^PK$", re.I)
+SHOWN_CHARS = 200                                          # 工具的错误消息最多显示这么多个字符
+READ_CHARS = 4000                                          # 脱敏时最多看前面这么多个字符
 THREAD_LIMIT = 20                                          # 读单条帖子时让工具带回会话里的多少条：回复帖前面可能排着上级帖，按编号挑
 MIN_GAP = 2.0
 PROBE_TIMEOUT = 60.0
@@ -290,7 +295,8 @@ def load_cookies(environ: Mapping[str, str], path: str | Path | None, allow_file
 def child_env(environ: Mapping[str, str], tool: str, cookies: Mapping[str, str] | None = None) -> dict[str, str]:
     """子进程的环境：去掉本项目的其他令牌，以及名字看起来像密钥的变量；X 登录信息只给 twitter-cli。
 
-    不做成“只给需要的”白名单：真实的工具要靠 HOME、PATH、代理、XDG、Node 相关的变量才能运行，漏一个就坏。"""
+    不做成“只给需要的”白名单：真实的工具要靠 HOME、PATH、代理、XDG、Node 相关的变量才能运行，漏一个就坏；
+    读浏览器登录信息和钥匙串还要 XAUTHORITY、SSH_AUTH_SOCK、DBUS_SESSION_BUS_ADDRESS。两张名单见 test_review_round3.py。"""
     env = {k: v for k, v in environ.items()
            if k not in STRIPPED_VARS and k not in COOKIE_VARS.values() and not SENSITIVE_NAME.search(k)}
     env["NO_COLOR"] = "1"
@@ -343,11 +349,12 @@ def _endpoint_404(tool: str, sub: str) -> EndpointNotFound:
 def _classify(tool: str, sub: str, code: str, message: str) -> Exception:
     """把工具报告的错误分到我们自己的几类里。错误文字只带：我们的说明、错误代码、脱敏之后再截短的消息。
 
-    先脱敏再截短：反过来的话，被截断的密钥不再等于登记过的值，前半截会漏出来。"""
+    消息再长也只处理前 READ_CHARS 个字符，脱敏之后再截到 SHOWN_CHARS：先截短的话，被截断的密钥不再等于登记过的值，
+    前半截会漏出来。"""
     code, message = str(code or ""), str(message or "")
     low = f"{code} {message}".lower()
     status = _status_of(code)
-    shown = redact(" ".join(message.split()))[:200]
+    shown = redact(" ".join(message.split()), READ_CHARS)[:SHOWN_CHARS]
     detail = f"{tool} {sub} 报告 {redact(code)[:40] or '错误'}" + (f"：{shown}" if shown else "")
     reading = sub in READ_SUB.values() or sub == "article"
     if _has(low, "429", status=status) or re.search(r"rate.?limit|too many requests", low):
