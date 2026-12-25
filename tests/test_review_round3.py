@@ -698,6 +698,42 @@ def test_sigterm_writes_what_was_fetched_and_ends_the_tool_it_started(tmp_path, 
         os.kill(tool_pid, 0)
 
 
+@pytest.mark.parametrize("command", ["collect", "wallets"])
+def test_another_sigterm_while_saving_does_not_cut_it_short(tmp_path, capsys, monkeypatch, command):
+    """关机脚本和 timeout -k 之类会隔一会儿再发一次：正在写盘时又收到，不能让文件只写出一半。"""
+    write, sent = cli.write_atomic, []
+
+    def interrupted_write(path, text):
+        sent.append(path.name)
+        signal.raise_signal(signal.SIGTERM)
+        return write(path, text)
+
+    def terminated():                                      # 正在取内容时收到第一个；从这时起每写一个文件又收到一个
+        monkeypatch.setattr(cli, "write_atomic", interrupted_write)
+        signal.raise_signal(signal.SIGTERM)
+    outside = signal.signal(signal.SIGTERM, lambda *_: None)       # 万一程序没有装上自己的处理，也不让测试进程被结束
+    try:
+        if command == "collect":
+            def second_search(argv, env):
+                terminated()
+                return X.out([])
+            code, out = collect(tmp_path, capsys, opencli(X.out([R2.recent(PID)]), second_search))
+            written = {p.name for p in R2.day_dir(tmp_path).iterdir()}
+            assert written == {"digest.json", "digest.md", "collect_summary.json"} == set(sent)
+        else:
+            TW.fill_store(tmp_path, R2.many_links(5))
+
+            def world(n, req):
+                if n == 3:
+                    terminated()
+                return to_profile(n, req)
+            code, out = export(tmp_path, capsys, Asked(world), "--expand-links")
+            assert sent == ["link_cache.json"] and len(R2.cache_of(tmp_path)["links"]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, outside)
+    assert code == 1 and "收到结束信号" in interrupted_note(out) and "保留" in interrupted_note(out), out.err
+
+
 def test_the_sigterm_handler_is_only_there_while_a_command_runs(tmp_path, capsys):
     before, during = signal.getsignal(signal.SIGTERM), []
 
