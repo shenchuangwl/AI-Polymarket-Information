@@ -177,13 +177,6 @@ def test_a_rate_limit_stops_the_name_lookups_too(tmp_path, capsys):
     assert (seen.count("resolved"), seen.count("failed"), seen.count("handle_not_resolved")) == (2, 1, 7)   # 没问的如实写“没有查”
 
 
-def test_nothing_more_is_asked_anywhere_once_the_short_link_service_limits_us(tmp_path, capsys):
-    TW.fill_store(tmp_path, [TW.post("101", "a https://t.co/aaa111 b https://polymarket.com/@Sample-Trader")])
-    world = Asked(lambda n, req: httpx.Response(429))
-    code, out = export(tmp_path, capsys, world)
-    assert code == 3 and world.log == ["t.co/aaa111"]      # 停就是停：也不再去查用户名
-    assert profile_statuses(tmp_path) == {"Sample-Trader": "handle_not_resolved"}
-
 
 @pytest.mark.parametrize("answer", [lambda n, req: httpx.Response(403), lambda n, req: httpx.Response(503)])
 @pytest.mark.parametrize("docs,flag", [(R2.many_links(40), "--expand-links"), (handles(10), "--resolve-profiles")])
@@ -193,7 +186,8 @@ def test_three_refusals_or_server_errors_in_a_row_stop_the_run(tmp_path, capsys,
     code, out = export(tmp_path, capsys, world, flag)
     assert code == 3 and len(world.log) == 3 and "连续 3 次" in out.err and "HTTP" in out.err
     assert R2.wallet_file(tmp_path, "wallet_leads.csv").is_file()
-    assert R2.cache_of(tmp_path) == {"links": {}, "handles": {}}
+    cache = R2.cache_of(tmp_path)
+    assert cache["links"] == {} and cache["handles"] == {} and sorted(map(len, cache["failed"].values())) == [0, 3]
 
 
 def test_an_unreachable_service_is_given_up_after_three_links(tmp_path, capsys):
@@ -224,6 +218,185 @@ def test_long_runs_report_progress_every_fifty(tmp_path, capsys):
     assert code == 0
     assert [line.split("（")[0] for line in out.out.splitlines() if "已问" in line] == [
         "短链接：已问 50/120 个", "短链接：已问 100/120 个", "用户名：已问 50/60 个"]
+
+
+# ---------------------------------------------------------------- 先问没问过的，上次没问成的排到最后；各个主机互不连累
+
+KINDS = {"短链接": ("https://t.co/{}", "--expand-links"), "用户名": ("https://polymarket.com/@{}", "--resolve-profiles")}
+
+
+def mention(tmp_path, doc: int, kind: str, *names: str) -> None:
+    TW.fill_store(tmp_path, [TW.post(str(doc), " ".join(KINDS[kind][0].format(n) for n in names))])
+
+
+def everyone_but(bad: dict):
+    """名字在 bad 里的，固定给出那个状态码（None 是连不上）；别的都正常回答。bad 可以中途改。"""
+    def answer(n, req):
+        name = req.url.params.get("q") or req.url.path.strip("/")
+        if name not in bad:
+            return to_profile(n, req) if req.url.host == "t.co" else found_user(name)
+        return refuse_connection(n, req) if bad[name] is None else httpx.Response(bad[name])
+    return answer
+
+
+def asked(world) -> list[str]:
+    """这次依次问了谁（连不上的会在 HTTP 层重试，只算一次），并清空记录。"""
+    names = list(dict.fromkeys(x.rsplit("/", 1)[-1] for x in world.log))
+    world.log.clear()
+    return names
+
+
+THREE_BAD = ("good1", "bad1", "good2", "bad2", "good3", "bad3")
+
+
+@pytest.mark.parametrize("status", [500, 403, None])
+@pytest.mark.parametrize("kind", ["短链接", "用户名"])
+def test_entries_that_always_fail_do_not_keep_new_ones_waiting(tmp_path, capsys, kind, status):
+    """3 个条目对方固定不答：别的都进了缓存，它们就排到最前面，一上来就“连续 3 次”停掉；以前新加的从此问不到，每次都是退出码 3。"""
+    mention(tmp_path, 101, kind, *THREE_BAD)
+    world = Asked(everyone_but({"bad1": status, "bad2": status, "bad3": status}))
+    code, out = export(tmp_path, capsys, world, KINDS[kind][1])
+    assert code == 0 and asked(world) == list(THREE_BAD)
+    for n in range(1, 5):
+        mention(tmp_path, 101 + n, kind, f"new{n}")
+        code, out = export(tmp_path, capsys, world, KINDS[kind][1])
+        assert asked(world) == [f"new{n}", "bad1", "bad2", "bad3"]       # 新的先问；旧的排在后面，每次照样再试
+        assert code == 0 and out.err == "" and "上次也没有问成" in out.out, out.err
+        cache = R2.cache_of(tmp_path)
+        assert f"https://t.co/new{n}" in cache["links"] or cache["handles"][f"new{n}"]["wallet"] == W4
+
+
+def test_what_was_not_reached_goes_before_what_failed(tmp_path, capsys):
+    """第一次刚开头就连续 3 个没问成而停下：下一次先问没轮到的，不是再撞一遍同样的 3 个。"""
+    mention(tmp_path, 101, "用户名", "bad1", "bad2", "bad3", "good1", "good2")
+    world = Asked(everyone_but({"bad1": 500, "bad2": 500, "bad3": 500}))
+    code, out = export(tmp_path, capsys, world)
+    assert code == 3 and asked(world) == ["bad1", "bad2", "bad3"] and "连续 3 次" in out.err
+    code, out = export(tmp_path, capsys, world)
+    assert code == 0 and asked(world) == ["good1", "good2", "bad1", "bad2", "bad3"]
+
+
+def test_failed_entries_take_turns(tmp_path, capsys):
+    """一直失败的比 3 个多：每次问到第 3 个就停，下一次从没轮到的接着试。恢复正常的那个不会被几个固定失败的一直挡住。"""
+    bad = {f"bad{i}": 503 for i in range(1, 6)}
+    mention(tmp_path, 101, "短链接", "bad1", "good1", "bad2", "good2", "bad3", "good3", "bad4", "good4", "bad5")
+    world = Asked(everyone_but(bad))
+    assert export(tmp_path, capsys, world, "--expand-links")[0] == 0 and len(asked(world)) == 9
+    code, out = export(tmp_path, capsys, world, "--expand-links")
+    assert code == 3 and asked(world) == ["bad1", "bad2", "bad3"]          # 只剩旧的，一个都没问到：全部失败，仍是 3
+    del bad["bad5"]
+    code, out = export(tmp_path, capsys, world, "--expand-links")
+    assert code == 0 and asked(world) == ["bad4", "bad5", "bad1", "bad2", "bad3"]
+    assert "https://t.co/bad5" in R2.cache_of(tmp_path)["links"]
+
+
+def test_failures_have_their_own_column_in_the_cache_and_are_not_results(tmp_path, capsys):
+    mention(tmp_path, 101, "短链接", "good1", "bad1")
+    mention(tmp_path, 102, "用户名", "good-name", "Bad-Name")
+    bad = {"bad1": 503, "Bad-Name": 503}
+    world = Asked(everyone_but(bad))
+    assert export(tmp_path, capsys, world)[0] == 0
+    cache = R2.cache_of(tmp_path)
+    assert cache["failed"] == {"links": ["https://t.co/bad1"], "handles": ["bad-name"]}
+    assert list(cache["links"]) == ["https://t.co/good1"] and list(cache["handles"]) == ["good-name"]      # 不是查询结果：下次照样问
+    bad.clear()
+    asked(world)
+    assert export(tmp_path, capsys, world)[0] == 0 and asked(world) == ["bad1", "Bad-Name"]
+    assert R2.cache_of(tmp_path)["failed"] == {"links": [], "handles": []}      # 问到了就从这一栏拿掉
+
+
+@pytest.mark.parametrize("column", [None, 5, "https://t.co/good2", [], ["https://t.co/good2"], {"links": "https://t.co/good2"},
+                                    {"links": {"https://t.co/good2": "2026-12-25T00:00:00Z"}, "handles": 3}, {"links": None}])
+def test_a_damaged_failure_column_is_treated_as_empty(tmp_path, capsys, column):
+    mention(tmp_path, 101, "短链接", "good2", "good1")
+    path = R2.wallet_file(tmp_path, "link_cache.json")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"links": {}, "handles": {}, "failed": column}), encoding="utf-8")
+    assert wallets.read_failed(path) == ([], [])
+    world = Asked(everyone_but({}))
+    code, out = export(tmp_path, capsys, world, "--expand-links")
+    assert code == 0 and asked(world) == ["good2", "good1"] and out.err == ""
+
+
+def test_the_failure_column_is_checked_entry_by_entry(tmp_path):
+    path = tmp_path / "link_cache.json"
+    path.write_text(json.dumps({"failed": {
+        "links": [1, None, ["https://t.co/x"], {"a": 1}, "https://evil.example/x", "http://t.co/abc", "https://t.co/a b", "https://t.co/ok2",
+                  "https://t.co/ok1", "https://t.co/ok2"],
+        "handles": [True, "", "with space", "UPPER", "x" * 81, "../../etc", "ok-name", "ok.name_2"]}}), encoding="utf-8")
+    assert wallets.read_failed(path) == (["https://t.co/ok2", "https://t.co/ok1"], ["ok-name", "ok.name_2"])
+    assert wallets.read_failed(tmp_path / "missing.json") == ([], [])
+
+
+@pytest.mark.parametrize("status,links_asked", [(403, 3), (503, 3), (None, 3), (429, 1)])
+def test_a_host_that_stops_answering_does_not_stop_the_other_one(tmp_path, capsys, status, links_asked):
+    """t.co 问不成，只停 t.co：Polymarket 的用户搜索是另一个主机，名字照常查。429 不用等到第 3 次，这个主机立刻停。"""
+    mention(tmp_path, 101, "短链接", "a1", "a2", "a3", "a4", "a5")
+    mention(tmp_path, 102, "用户名", "alice", "bob-two")
+    world = Asked(everyone_but(dict.fromkeys(("a1", "a2", "a3", "a4", "a5"), status)))
+    code, out = export(tmp_path, capsys, world)
+    assert asked(world) == ["a1", "a2", "a3"][:links_asked] + ["alice", "bob-two"]
+    assert profile_statuses(tmp_path) == {"alice": "resolved", "bob-two": "resolved"}
+    assert code == 3 and "展开短链接时" in out.err and "查用户名" not in out.err      # 新加的短链接没问成：仍然是接口不可用
+
+
+def test_both_hosts_failing_are_both_reported(tmp_path, capsys):
+    mention(tmp_path, 101, "短链接", "a1", "a2", "a3")
+    mention(tmp_path, 102, "用户名", "alice", "bob-two")
+    code, out = export(tmp_path, capsys, Asked(lambda n, req: httpx.Response(429 if req.url.host == "t.co" else 500)))
+    assert code == 3 and "展开短链接时被限流了" in out.err and "用户名查询全部失败" in out.err
+
+
+@pytest.mark.parametrize("new,bad,code,what", [
+    ([], {}, 3, "没有新的，旧的全部失败"),
+    (["n1"], {}, 0, "新的问到了，旧的照旧失败"),
+    (["n1"], {"n1": 500}, 3, "新旧全部失败"),
+    (["n1", "n2", "n3", "n4"], {"n2": 500, "n3": 500, "n4": 500}, 3, "做到一半对方开始不答：新的也没问成"),
+    (["n1", "n2", "n3"], {"n3": 429}, 3, "被限流：前面成功过多少都是 3"),
+    (["n1"], {"bad1": 429}, 3, "旧的那个被限流，也是 3"),
+])
+@pytest.mark.parametrize("kind", ["短链接", "用户名"])
+def test_exit_code_tells_stubborn_entries_from_a_service_that_is_down(tmp_path, capsys, kind, new, bad, code, what):
+    broken = {"bad1": 500, "bad2": 500, "bad3": 500}
+    mention(tmp_path, 101, kind, *THREE_BAD)
+    world = Asked(everyone_but(broken))
+    assert export(tmp_path, capsys, world, KINDS[kind][1])[0] == 0
+    broken.update(bad)
+    if new:
+        mention(tmp_path, 102, kind, *new)
+    got, out = export(tmp_path, capsys, world, KINDS[kind][1])
+    assert got == code, (what, out.err)
+    assert (out.err == "") is (code == 0) and R2.wallet_file(tmp_path, "wallet_leads.csv").is_file()
+    assert ("上次也没有问成" in out.err) is (not new)        # 只剩旧的那几个时说出来：每次都是它们的话，使用者看得出不是接口坏了
+
+
+def test_stubborn_links_do_not_fail_a_run_whose_new_names_were_all_found(tmp_path, capsys):
+    """旧的短链接固定 403，这次新加的是用户名：新条目都查到了，不是接口不可用。1.1.0 在这里也报 3。"""
+    mention(tmp_path, 101, "短链接", *THREE_BAD)
+    world = Asked(everyone_but({"bad1": 403, "bad2": 403, "bad3": 403}))
+    assert export(tmp_path, capsys, world)[0] == 0
+    for n in range(1, 4):
+        mention(tmp_path, 101 + n, "用户名", f"newname{n}")
+        asked(world)
+        code, out = export(tmp_path, capsys, world)
+        assert code == 0 and asked(world) == ["bad1", "bad2", "bad3", f"newname{n}"] and out.err == ""
+    assert {k: v for k, v in profile_statuses(tmp_path).items() if k} == {f"newname{n}": "resolved" for n in range(1, 4)}
+
+
+def test_max_links_is_spent_on_new_links_first(tmp_path, capsys):
+    mention(tmp_path, 101, "短链接", *THREE_BAD)
+    world = Asked(everyone_but({"bad1": 500, "bad2": 500, "bad3": 500}))
+    export(tmp_path, capsys, world, "--expand-links")
+    mention(tmp_path, 102, "短链接", "new1", "new2")
+    asked(world)
+    code, out = export(tmp_path, capsys, world, "--expand-links", "--max-links", "2")
+    assert code == 0 and asked(world) == ["new1", "new2"] and "还有 3 个没有展开" in out.out
+
+
+def test_readme_describes_the_queue():
+    part = README.split("### 8. 策略路线归类与钱包清单")[1].split("### 9.")[0]
+    for phrase in ("先问没问过的", "排到最后", "`failed`", "只停这个主机", "不论前面成功过多少", "上次就没问成的"):
+        assert phrase in part, phrase
 
 
 @pytest.mark.parametrize("value,expected", [
