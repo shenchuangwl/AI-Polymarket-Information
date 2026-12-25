@@ -6,8 +6,9 @@
 2. 个人主页是 /profile/<地址> 或 /@<地址>-<数字> 的，地址就在链接里；是 /@<用户名> 的，
    用 Polymarket 公开的用户搜索按名字查，只有恰好一个同名用户时才采用它的钱包地址。
 
-查询结果缓存在输出目录的 link_cache.json 里。上次没有问成的另记一栏（failed）：只用来排这次提问的先后，和分清没问成的是新条目
-还是旧条目。那个文件可能被手改或写坏，所以读回来时逐项校验，不合格的条目当作没有；写进线索文件的每个地址都再过一遍 is_wallet。"""
+查询结果缓存在输出目录的 link_cache.json 里。上次没有问成的另记一栏（failed），用来排这次提问的先后；其中看得出是条目自己有问题、
+不是对方不可用的，再记一栏（own_fault），用来定退出码。那个文件可能被手改或写坏，所以读回来时逐项校验，不合格的条目当作没有；
+写进线索文件的每个地址都再过一遍 is_wallet。"""
 
 from __future__ import annotations
 
@@ -191,12 +192,16 @@ def retry_after_note(value: str) -> str:
 class AskGuard:
     """逐条去问一个主机的循环：先问谁、什么时候停、停下来算不算这个主机不可用。每个主机各有一个，互不影响。
 
-    waiting 是上次没有问成的条目（缓存文件的 failed 一栏），按失败的先后排；问的过程中随时更新，最后写回去。"""
+    waiting 是上次没有问成的条目（缓存文件的 failed 一栏），按失败的先后排；问的过程中随时更新，最后写回去。
+    上次没问成有两种原因：条目自己的问题（对方固定不答这一个），或者主机当时不可用。proven（own_fault 一栏）是已经看出属于前一种的；
+    不在里面的就是还分不清，按主机不可用对待。"""
 
-    def __init__(self, doing: str, nothing: str, waiting: Iterable[str] = ()):
+    def __init__(self, doing: str, nothing: str, waiting: Iterable[str] = (), proven: Iterable[str] = ()):
         self.doing, self.nothing = doing, nothing          # 在做什么；一个回答都没有时怎么说
         self.waiting = dict.fromkeys(waiting)              # 当作有先后的集合用
-        self.stubborn = frozenset(self.waiting)            # 上次就没问成的：这次又没问成，多半是条目自己的问题
+        self.old = frozenset(self.waiting)                 # 上次就没问成的
+        self.proven = self.old.intersection(proven)
+        self.missed: list[str] = []                        # 这次没问成的，按先后
         self.answers = self.failures = self.new_failures = self.in_a_row = 0
         self.limited = False
         self.reason = self.last_error = ""                 # reason 不为空：已经停下来，不再问这个主机
@@ -214,8 +219,9 @@ class AskGuard:
 
     def failed(self, key: str, exc: NetworkError) -> None:
         """没有问成。限流（429）一次就停；403、5xx、连不上，连续 STOP_AFTER 次就停。"""
+        self.missed.append(key)
         self.failures += 1
-        self.new_failures += key not in self.stubborn
+        self.new_failures += key not in self.old
         self.in_a_row += 1
         self.waiting.pop(key, None)
         self.waiting[key] = None                           # 排到最后
@@ -227,16 +233,33 @@ class AskGuard:
             self.reason = (f"{self.doing}时连续 {self.in_a_row} 次没有问成，已停止：{exc}"
                            + (f"；{retry_after_note(retry_after)}" if retry_after else ""))
 
+    def own_fault(self) -> list[str]:
+        """没问成的里面，看得出是条目自己有问题的：以前就看出来的，加上这次没问成、而这个主机这次答过别的条目的。
+
+        让这个主机停下来的那一串里，第一次没问成的不算：对方可能正是从那时起谁都不答了，下次再看。限流说的是主机，整串都不算。"""
+        seen = set(self.missed) if self.answers else set()
+        if self.reason:
+            seen -= {k for k in self.missed[-self.in_a_row:] if self.limited or k not in self.old}
+        return [k for k in self.waiting if k in self.proven or k in seen]
+
     def trouble(self, anything_answered: bool) -> str:
         """这个主机这次算不算不可用：算就返回原因，不算返回空字符串。anything_answered：这次不管哪个主机，有没有条目得到回答。
 
-        被限流一定算。没问成的全是上次就没问成的，只要别的条目得到了回答就不算（是那几个条目自己的问题），一个回答都没有才算。
-        有新条目没问成的，停了下来、或者这个主机一个回答都没有就算；只是其中几个没问成，不算。"""
+        被限流一定算。这个主机答过别的条目：有新条目没问成、并且停了下来才算；没问成的都是旧条目，或者只是其中几个没问成，不算。
+        这个主机一个回答都没有：算。别的主机答了什么，说明不了它可用；只有没问成的全是 proven 时，别的主机有回答就不算。"""
         if self.limited:
             return self.reason
-        if not self.failures or (anything_answered and not self.new_failures):
+        if not self.failures:
             return ""
-        return self.reason or ("" if self.answers else f"{self.nothing}（{self.failures} 个都失败）：{self.last_error}")
+        if self.answers:
+            return self.reason if self.new_failures else ""
+        proven = self.proven.issuperset(self.missed)
+        if proven and anything_answered:
+            return ""
+        note = "" if self.new_failures else "（这次问的几个上次也没有问成" + (
+            "：总是它们的话，是它们自己的问题）" if proven else
+            "，而这个主机这次一个回答都没给：分不清是它不可用，还是这几个自己的问题，先按它不可用算）")
+        return (self.reason or f"{self.nothing}（{self.failures} 个都失败）：{self.last_error}") + note
 
 
 def expand(http: Http, link: str) -> str | None:
@@ -365,10 +388,12 @@ def read_cache(path: str | Path, negative_days: float, now: datetime | None = No
     return links, handles
 
 
-def read_failed(path: str | Path) -> tuple[list[str], list[str]]:
+def read_failed(path: str | Path, column_name: str = "failed") -> tuple[list[str], list[str]]:
     """缓存文件的 failed 一栏：上次没有问成的（短链接，小写的用户名），各按失败的先后。它不是查询结果：这些条目这次照样会问，
-    只是排到最后。整栏形状不对的当作没有；不像短链接、不像用户名的逐个丢掉。"""
-    column = _load_cache(path).get("failed")
+    只是排到最后。own_fault 一栏形状相同，是其中看得出是条目自己有问题的。
+
+    整栏形状不对的当作没有（以前的版本没有这两栏）；不像短链接、不像用户名的逐个丢掉。"""
+    column = _load_cache(path).get(column_name)
     column = column if isinstance(column, dict) else {}
 
     def pick(name: str, shape: str) -> list[str]:
@@ -377,10 +402,10 @@ def read_failed(path: str | Path) -> tuple[list[str], list[str]]:
     return pick("links", r"https://t\.co/[A-Za-z0-9]+"), pick("handles", r"[a-z0-9_.\-]{1,80}")
 
 
-def dump_cache(links: Mapping[str, str | dict], handles: Mapping[str, dict], failed_links: Iterable[str] = (),
-               failed_handles: Iterable[str] = ()) -> str:
+def dump_cache(links: Mapping[str, str | dict], handles: Mapping[str, dict], of_links: AskGuard, of_handles: AskGuard) -> str:
     return json.dumps({"links": dict(links), "handles": dict(handles),
-                       "failed": {"links": list(failed_links), "handles": list(failed_handles)}},
+                       "failed": {"links": list(of_links.waiting), "handles": list(of_handles.waiting)},
+                       "own_fault": {"links": of_links.own_fault(), "handles": of_handles.own_fault()}},
                       ensure_ascii=False, indent=1, sort_keys=True)
 
 

@@ -718,7 +718,7 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
 
     缓存每新增 CACHE_FLUSH_EVERY 个结果写一次盘，中断或出错时再写一次：已经问到的不白问。
     先问没问过的，上次没问成的排到最后。一个主机被限流，或者连续几次问不成，这次就不再问它，另一个主机照常；已有的结果照常
-    写出，最后报接口不可用（退出码 3）。没问成的都是上次就没问成的旧条目、别的问到了，不算不可用（见 AskGuard.trouble）。
+    写出，最后报接口不可用（退出码 3）。没问成的只是几个自己有问题的旧条目，不算不可用（见 AskGuard.trouble）。
     对方只拒绝某一条时，把它记成带期限的 refused，接着问下一条，不影响退出码。"""
     from .x.search import to_csv
     wcfg = ctx.cfg.get("wallets") or {}
@@ -729,13 +729,14 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
     cache_path = folder / "link_cache.json"
     links_cache, handles_cache = wallets_mod.read_cache(cache_path, keep_days)
     failed_links, failed_names = wallets_mod.read_failed(cache_path)
-    links_guard = wallets_mod.AskGuard("展开短链接", "短链接一个也没有展开", failed_links)
-    names_guard = wallets_mod.AskGuard("查用户名", "用户名查询全部失败", failed_names)
+    own_links, own_names = wallets_mod.read_failed(cache_path, "own_fault")
+    links_guard = wallets_mod.AskGuard("展开短链接", "短链接一个也没有展开", failed_links, own_links)
+    names_guard = wallets_mod.AskGuard("查用户名", "用户名查询全部失败", failed_names, own_names)
     unsaved = 0
 
     def save_cache() -> None:
         nonlocal unsaved
-        write_atomic(cache_path, wallets_mod.dump_cache(links_cache, handles_cache, links_guard.waiting, names_guard.waiting))
+        write_atomic(cache_path, wallets_mod.dump_cache(links_cache, handles_cache, links_guard, names_guard))
         unsaved = 0
 
     def remember() -> None:                                # 缓存里新增了一个结果
@@ -860,13 +861,12 @@ def _wallet_leads(ctx: Context, docs: list, text_rows: list[dict], folder: Path,
     guards = (links_guard, names_guard)
     trouble = [t for t in (g.trouble(any(x.answers for x in guards)) for g in guards) if t]
     if trouble:
-        only_old = not any(g.new_failures or g.limited for g in guards)
-        raise NetworkError("；".join(trouble) + ("（这次问的几个上次也没有问成：总是它们的话，是它们自己的问题）" if only_old else "")
+        raise NetworkError("；".join(trouble)
                            + "。结果文件已经写出；没有问成的不进缓存，过一会儿重新执行会接着做：先问没问过的，这次没问成的排到最后")
     stubborn = sum(g.failures for g in guards if not g.new_failures)
     if stubborn:
-        say(f"没有问成的 {stubborn} 个上次也没有问成：多半是它们自己的问题，不算接口不可用。它们以后都排在最后问"
-            f"（名单在 {cache_path} 的 failed 一栏）")
+        say(f"没有问成的 {stubborn} 个上次也没有问成，而它们的主机答过别的条目：多半是它们自己的问题，不算接口不可用。它们以后都排在"
+            f"最后问（名单在 {cache_path} 的 own_fault 一栏）")
 
 
 # ---------------------------------------------------------------- github
