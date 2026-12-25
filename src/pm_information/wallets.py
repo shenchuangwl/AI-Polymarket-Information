@@ -22,7 +22,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from .http import Http, NetworkError
+from .http import BadRedirect, Http, NetworkError
 from .log import redact
 from .model import Document, now_iso
 
@@ -156,14 +156,16 @@ def profile_ref(url: str) -> tuple[str, str] | None:
 
 
 class BadAnswer(NetworkError):
-    """对方回了话，但没有给出能用的结果。status 是 HTTP 状态码，retry_after 是它给的 Retry-After（原文，可能是空的）。
+    """对方回了话，但没有给出能用的结果。status 是 HTTP 状态码（跳转目标解析不了时拿不到回应，记 0），
+    retry_after 是它给的 Retry-After（原文，可能是空的）。
 
-    refused：只是这一条被拒绝（没有跳转目标，或者 429、403、5xx 以外的错误状态），别的条目照常能问：记成带期限的
-    refused。429、403、5xx 说的是对方现在整体不答：不进缓存，下次再试；问到第几次停由 AskGuard 决定。"""
+    refused：只是这一条被拒绝（没有跳转目标，目标不是能用的地址，或者 429、403、5xx 以外的错误状态），别的条目照常能问：
+    记成带期限的 refused。429、403、5xx 说的是对方现在整体不答：不进缓存，下次再试；问到第几次停由 AskGuard 决定。"""
 
-    def __init__(self, message: str, resp: httpx.Response):
+    def __init__(self, message: str, resp: httpx.Response | None = None):
         super().__init__(message)
-        self.status, self.retry_after = resp.status_code, resp.headers.get("Retry-After") or ""
+        self.status = resp.status_code if resp is not None else 0
+        self.retry_after = (resp.headers.get("Retry-After") or "") if resp is not None else ""
 
     @property
     def refused(self) -> bool:
@@ -241,19 +243,26 @@ def expand(http: Http, link: str) -> str | None:
     """短链接指向哪里。只读第一跳，不去访问它指向的网站。不是短链接的一律拒绝（不拿任意地址去发请求）。
 
     只有 404 和 410 算“没有这个短链接”，返回 None（调用方可以把它记进缓存）。别的回应——限流、拒绝、5xx、跳转却没给目标、
-    200 却找不到跳转目标（拦截页或警告页）——都抛 BadAnswer；连不上抛 NetworkError。"""
+    目标不是能用的地址、200 却找不到跳转目标（拦截页或警告页）——都抛 BadAnswer；连不上抛 NetworkError。"""
     parts = urlsplit(link)
     if parts.scheme != "https" or (parts.hostname or "").lower() not in SHORT_HOSTS:
         raise ValueError(f"不是短链接：{redact(link)[:60]}")
-    resp = http.request("GET", link, follow_redirects=False, retry_statuses=NO_RETRY)
+    not_an_address = "短链接服务返回了跳转，但目标不是能用的地址"
+    try:
+        resp = http.request("GET", link, follow_redirects=False, retry_statuses=NO_RETRY)
+    except BadRedirect:
+        raise BadAnswer(not_an_address) from None
     code = resp.status_code
     if code in (404, 410):
         return None
     if 300 <= code < 400:
         target = resp.headers.get("Location") or ""
-        if target:
+        if not target:
+            raise BadAnswer(f"短链接服务返回 HTTP {code}，但没有给出跳转目标", resp)
+        try:
             return urljoin(link, target)
-        raise BadAnswer(f"短链接服务返回 HTTP {code}，但没有给出跳转目标", resp)
+        except ValueError:                                 # httpx 认、urllib 不认的写法
+            raise BadAnswer(not_an_address, resp) from None
     if code == 200:                                        # 对浏览器它回一个带 meta refresh 的页面
         m = _META_REFRESH.search(resp.text) or _JS_REPLACE.search(resp.text)
         if m:
@@ -267,10 +276,13 @@ def resolve_handle(http: Http, search_url: str, handle: str) -> tuple[str | None
 
     只认名字完全相同（不分大小写）的用户：一个都没有是 not_found；不止一个是 ambiguous——先数人头再看钱包，
     两个同名用户里只有一个有钱包也算不止一个；都不猜。接口一次最多回 20 条，满 20 条时规则不变。
-    接口拒绝这个名字（429、403 以外的 4xx）、回应的形状不认识（不是 JSON、最外层不是对象、profiles 不是列表）是 refused：
-    不能当成“没有这个人”。429、403、5xx 抛 BadAnswer，连不上抛 NetworkError：这次没有问成。"""
-    resp = http.get(search_url, params={"q": handle, "search_profiles": "true", "limit_per_type": 20},
-                    retry_statuses=NO_RETRY)
+    接口拒绝这个名字（429、403 以外的 4xx）、回应的形状不认识（不是 JSON、最外层不是对象、profiles 不是列表、跳转到一个
+    不是地址的东西）是 refused：不能当成“没有这个人”。429、403、5xx 抛 BadAnswer，连不上抛 NetworkError：这次没有问成。"""
+    try:
+        resp = http.get(search_url, params={"q": handle, "search_profiles": "true", "limit_per_type": 20},
+                        retry_statuses=NO_RETRY)
+    except BadRedirect:
+        return None, "refused"
     if resp.status_code != 200:
         problem = BadAnswer(f"用户搜索接口返回 HTTP {resp.status_code}", resp)
         if problem.refused:

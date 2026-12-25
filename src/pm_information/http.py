@@ -2,6 +2,7 @@
 
 - 429、5xx（含 529）按 Retry-After 或指数退避重试；403、404 等不重试，直接交给调用方判断。
 - 连接失败、超时重试用尽后抛 NetworkError，命令行把它映射为退出码 3（接口不可用）。
+- 对方回了跳转、目标却不是能访问的地址时抛 BadRedirect（也是 NetworkError），不重试。
 """
 
 from __future__ import annotations
@@ -24,8 +25,18 @@ class NetworkError(Exception):
     """连不上或一直超时。"""
 
 
+class BadRedirect(NetworkError):
+    """对方回了跳转，但目标不是能访问的地址（端口写错、有控制字符、太长、mailto: 之类）。对方答了话，不是连不上，重试也一样。"""
+
+
 class Cancelled(Exception):
     """收到中断：正在进行的等待被取消。只会出现在工作线程里，主线程按“已中断”收尾。"""
+
+
+def _is_bad_redirect(exc: Exception) -> bool:
+    """httpx 收到跳转时总会先解析目标，不跟随也一样。解析不了时，有的抛 RemoteProtocolError（由 InvalidURL 引起），
+    有的直接抛 InvalidURL，还有的漏出底层的 ValueError（括号不成对，或国际化域名写坏时的编码错误）。"""
+    return isinstance(exc, (httpx.InvalidURL, ValueError)) or isinstance(exc.__context__, httpx.InvalidURL)
 
 
 class Http:
@@ -89,10 +100,13 @@ class Http:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             self._throttle(host)
-            try:
+            request = self._client.build_request(method, url, params=params, headers=headers, json=json)
+            try:                                           # 我们自己的地址写错了，上一行就会报出来，不会和对方的跳转混在一起
                 self.requests_made += 1
-                resp = self._client.request(method, url, params=params, headers=headers, json=json, **extra)
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                resp = self._client.send(request, **extra)
+            except (httpx.TransportError, httpx.InvalidURL, ValueError) as exc:
+                if _is_bad_redirect(exc):
+                    raise BadRedirect(redact(f"{method} {url} 返回了跳转，但目标不是能访问的地址")) from None
                 last_exc = exc
                 log.debug("网络错误 %s %s: %s", method, redact(url), redact(exc))
                 if not retry_network:                     # 写入类请求：是否已生效要由调用方先查清楚

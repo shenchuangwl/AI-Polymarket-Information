@@ -21,6 +21,7 @@ import test_review_round2 as R2
 import test_wallet_leads as TW
 from fixtures import xcli as X
 from pm_information import cli, wallets
+from pm_information.http import BadRedirect, NetworkError
 from pm_information.log import redact, register_secret
 from pm_information.x import cli_backend as cb
 from pm_information.x import collect as xc
@@ -391,6 +392,65 @@ def test_max_links_is_spent_on_new_links_first(tmp_path, capsys):
     asked(world)
     code, out = export(tmp_path, capsys, world, "--expand-links", "--max-links", "2")
     assert code == 0 and asked(world) == ["new1", "new2"] and "还有 3 个没有展开" in out.out
+
+
+# ---------------------------------------------------------------- 跳转到一个不是地址的东西：是这一条的问题，不是连不上
+
+BAD_TARGETS = {
+    "端口不全": "http://[::1", "端口不是数字": "https://example.com:port/", "控制字符": "http://exam\x7fple.com/",
+    "太长": "https://example.com/" + "a" * 70000, "不是 IP": "https://[not-an-ip]/",              # 以前当成“连不上”，重试 4 次
+    "坏的国际化域名": "https://xn--/", "邮件地址": "mailto:someone@example.org", "脚本": "javascript:alert(1)", "缺斜杠": "https:foo",
+    "半个括号": ":x://[", "右半个括号": "http://]"}           # 从“坏的国际化域名”起：以前整条命令崩掉
+
+
+@pytest.mark.parametrize("target", BAD_TARGETS.values(), ids=BAD_TARGETS)
+def test_a_redirect_to_something_that_is_not_an_address_is_a_refusal_of_that_link(tmp_path, capsys, target):
+    """httpx 不跟随跳转时也会解析目标。解析不了的，以前前 5 种每次执行都发 5 个请求、等约 15 秒；其余几种更糟：退出码 1，
+    后面的链接一个也问不到，线索文件不写，而且每次执行都停在同一条上。"""
+    mention(tmp_path, 101, "短链接", "weird1", "good1")
+    world = Asked(lambda n, req: httpx.Response(301, headers={"Location": target}) if req.url.path == "/weird1" else to_profile(n, req))
+    waits: list[float] = []
+    code, out = export(tmp_path, capsys, world, "--expand-links", sleep=waits.append)
+    assert code == 0 and out.err == "" and world.log == ["t.co/weird1", "t.co/good1"] and max(waits, default=0) < 1, out.err
+    assert "被拒绝 1 个" in out.out and "失败 0 个" in out.out and R2.leads_txt(tmp_path) == [W2]
+    cache = R2.cache_of(tmp_path)
+    assert cache["links"]["https://t.co/weird1"]["status"] == "refused" and cache["failed"]["links"] == []
+    world.log.clear()
+    code, out = export(tmp_path, capsys, world, "--expand-links")
+    assert code == 0 and world.log == []                   # 7 天内不再问
+
+
+@pytest.mark.parametrize("follow", [None, False])
+@pytest.mark.parametrize("target", ["https://example.com:port/", "mailto:someone@example.org", "https://xn--/", ":x://["])
+def test_a_bad_redirect_is_not_retried_and_not_called_unreachable(make_http, clock, follow, target):
+    seen: list[str] = []
+
+    def world(req):
+        seen.append(str(req.url))
+        return httpx.Response(302, headers={"Location": target})
+    with pytest.raises(BadRedirect) as e:
+        make_http(world).get("https://example.org/a", follow_redirects=follow)
+    assert isinstance(e.value, NetworkError) and len(seen) == 1 and clock.sleeps == []      # 别的命令照旧按 NetworkError 处理
+    assert "无法连接" not in str(e.value) and target not in str(e.value)
+
+
+def test_our_own_bad_address_and_a_dropped_connection_are_not_called_bad_redirects(make_http):
+    """钉住已有行为：要访问的地址自己写错了（例如配置里的端口），或者连接断了，不能说成对方的跳转有问题。"""
+    with pytest.raises(httpx.InvalidURL):
+        make_http(to_profile).get("https://example.org:port/")
+    seen: list[int] = []
+
+    def dropped(req):
+        seen.append(1)
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+    with pytest.raises(NetworkError) as e:
+        make_http(dropped).get("https://example.org/")
+    assert type(e.value) is NetworkError and len(seen) == 5          # 连接问题照旧重试
+
+
+def test_a_user_search_that_redirects_to_nowhere_refuses_that_name(make_http):
+    http = make_http(lambda req: httpx.Response(302, headers={"Location": "https://example.com:port/"}))
+    assert wallets.resolve_handle(http, TW.SEARCH, "Sample-Trader") == (None, "refused")
 
 
 def test_readme_describes_the_queue():
