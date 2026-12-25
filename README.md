@@ -194,7 +194,7 @@ https://x.com/sample_user/status/1900000000000000101
 已保存。保存位置：out/store/docs/1900000000000000101.md
 ```
 
-- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。检索到一半遇到限流、超时、按 Ctrl-C 或出现预料之外的错误时，已取回的先写进结果表再退出。
+- `x search --source cli`：每个检索词调用一次工具，取回的帖子在本地按关键词过滤（规则与链接清单相同），结果表多出 `likes`、`views` 两列。`search_links.txt` 只有命中帖子的链接，可以直接交给 `x verify-links`，用官方嵌入接口独立核对。`--save matched|all|none` 决定取回的帖子存不存进本地资料库（默认只存命中的）；`--since 2026-12-01` 在本地去掉这一天以前发布的；`--max-results` 是每个检索词取回的条数（1–100）。检索到一半遇到限流、超时、按 Ctrl-C、收到 SIGTERM 或出现预料之外的错误时，已取回的先写进结果表再退出，标准错误里写明“结果不完整”；重新执行会从头开始。
 - 想检索得更宽：发给 X 的检索词可以和本地关键词不同，在配置的 `[x.cli.remote_queries]` 里按周期各写一组（例如 `"5m" = ["polymarket 5min", "polymarket 5 minute"]`）；本地过滤仍按 `x.keywords`。检索词原样交给工具，X 的搜索运算符（`OR`、`since:` 等）是否生效取决于工具，没有验证。检索词不能以 `-` 开头，不能含控制字符（换行、制表符等），最长 500 个字符。
 - `x save --adapter cli`：读一条帖子。只保存编号对得上的那一条。帖子是长文时会再调用一次读长文正文：判断依据是正文只有一个短链接且没有媒体，或展开的链接指向长文（只认 x.com / twitter.com 上的长文地址，别的网站路径里有 `/article/` 不算）；给的就是长文地址（`https://x.com/<用户>/article/<编号>`）时一定会读。`--thread` 在这个适配器下暂不支持。
 
@@ -269,19 +269,21 @@ $ pm-info --config config/local.toml x collect --timeframe 5m
 - `--account` 和 `[x.collect] accounts` 点名的账号不按关键词过滤，即使它同时写在 `x.cli.fallback_accounts` 里；同一个账号（不分大小写）一次运行只读一次。
 - 走后备（站内搜索不可用）时，后备账号的帖子要在本地命中某个检索词才留下。本地过滤是把检索词按空格拆开、要求每个词都出现，不理解 X 的搜索运算符（`OR`、引号、`-词`、`min_faves:` 等），带运算符的检索词在后备时几乎都不命中：`x collect` 的检索词请写普通的词。`x search --source cli` 可以把带运算符的写进 `[x.cli.remote_queries]`，它的本地过滤仍按 `x.keywords`。
 
-输出在 `out/x/collect/<UTC 日期>/`：`digest.json`（每条：排名、类别、作者、发布时间、链接、互动数、互动分、不超过 140 字符的摘录）、`digest.md`（同样内容的表格）、`collect_summary.json`（各步计数、所用工具、是否用了后备、调用次数、耗时）。入选的帖子存进本地资料库（`--save` 的规则同上，`matched` 指入选清单的）。站内搜索不可用时同样会改读后备账号，并在输出和清单里写明“不是全站搜索”。
+输出在 `out/x/collect/<UTC 日期>/`：`digest.json`（每条：排名、类别、作者、发布时间、链接、互动数、互动分、不超过 140 字符的摘录）、`digest.md`（同样内容的表格）、`collect_summary.json`（各步计数、所用工具、是否用了后备、调用次数、耗时、这次写的是哪两个清单文件）。入选的帖子存进本地资料库（`--save` 的规则同上，`matched` 指入选清单的）。站内搜索不可用时同样会改读后备账号，并在输出和清单里写明“不是全站搜索”。
 
-`digest.json` 和 `collect_summary.json` 里都有三项说明内容是怎么来的：`search_ok`（成功的检索次数，搜到 0 条也算成功）、`search_failed`（出错的检索词个数）和 `mode`。`mode` 是 `search`（至少一次站内搜索成功）、`timeline_fallback`（搜索不可用，改读了后备账号）或 `accounts_only`（检索全部出错，内容只来自点名账号的时间线）；后两种和“有检索词失败”的情况，`digest.md` 的抬头都会写明。
+`digest.json` 和 `collect_summary.json` 里都有四项说明内容是怎么来的：`search_ok`（成功的检索次数，搜到 0 条也算成功）、`search_failed`（出错的检索词个数）、`aborted`（采集做到一半停下来的原因，空的表示做完了）和 `mode`。`mode` 是 `search`（至少一次站内搜索成功）、`timeline_fallback`（搜索不可用，改读了后备账号）或 `accounts_only`（检索全部出错，内容只来自点名账号的时间线）；后两种 `mode`、有检索词出错、采集中止，`digest.md` 的抬头都会写明。
 
-退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、超时是 3（已取回的先整理并写下来）；一部分调用失败是 4（检索全部出错、只有账号时间线读到内容也是 4）。按 Ctrl-C 或出现预料之外的错误时（退出码 1），已取回的同样先整理写盘，`collect_summary.json` 的 `aborted` 写明原因。
+采集做到一半停下来（限流、超时、工具用不了、按 Ctrl-C、收到 SIGTERM、预料之外的错误）时，已取回的先整理写盘，抬头写“这次采集中止（原因），清单不完整”。当天目录里已经有一份没有中止的清单时不去盖它，残缺的这份写到 `digest.aborted.json`、`digest.aborted.md`；没有时写正常的文件名。`collect_summary.json` 的 `digest_files` 写明这次写的是哪两个文件。一条都没取回就停下来时不写任何文件。重新执行是从头开始，不会接着上次的做。
 
-定时执行交给系统的 cron，本工具不内置调度器。每天一次、日志追加到文件的例子（同一天重复执行会覆盖当天目录）：
+退出码：有结果是 0；时间窗内一条都没有也是 0，输出里写“入选 0 条”；工具没装、没登录、调用次数会超过上限是 2；限流、超时是 3；一部分调用失败是 4（检索全部出错、只有账号时间线读到内容也是 4）；按 Ctrl-C、收到 SIGTERM 或出现预料之外的错误是 1。
+
+定时执行交给系统的 cron，本工具不内置调度器。每天一次、日志追加到文件的例子（同一天重复执行会覆盖当天目录里的清单）：
 
 ```cron
 10 8 * * * cd /path/to/AI-Polymarket-Information && .venv/bin/pm-info --config config/local.toml x collect --timeframe 5m >> x_collect.log 2>&1
 ```
 
-cron 的环境里没有图形界面和你的 shell 配置：先在同一台机器上手工执行一遍这条命令，确认工具找得到、登录有效。
+cron 的环境里没有图形界面和你的 shell 配置：先在同一台机器上手工执行一遍这条命令，确认工具找得到、登录有效。外面套了 `timeout`、用 `kill` 结束或机器关机时，程序收到的是 SIGTERM：收尾与按 Ctrl-C 相同，正在执行的第三方工具也会结束。
 
 ### 6. 写入 Notion
 
@@ -371,7 +373,7 @@ $ pm-info wallets export --resolve-profiles
   - 对方整体不答（限流 429、403、5xx、连不上）算失败：失败的不进缓存，再执行一次会接着试。遇到限流立刻停；403、5xx、连不上，连续 3 次也停（中间只要有一条得到回答就重新数）。停下来之后这次不再发任何请求，已经问到的写进缓存，结果文件照常写出，终端写明原因和对方给的等待时间（Retry-After）。429 和 5xx 不重试；连不上的，每一条先重试几次（`http.max_retries`）再算失败。
   - 只是这一条被拒绝（其他 4xx、返回了页面却没有跳转目标、回应的格式不认识）记成 `refused`，接着问下一条，不影响退出码。想提前重问，删掉 `link_cache.json` 里对应的条目。
   - 用户名同理：查询失败的不进缓存，再执行一次会接着查。`not_found`、`ambiguous`、`refused` 这几种结果带着查询时间，超过 `wallets.negative_cache_days`（默认 7）天会重新问（对方以后可能改名、注册，或者不再拒绝）。
-  - 缓存每新增 20 个结果写一次盘，每问 50 个输出一行进度；按 Ctrl-C 或中途出错时，已经问到的也先写进去。缓存文件读回来时逐项校验，被改坏的条目当作没有缓存。
+  - 缓存每新增 20 个结果写一次盘，每问 50 个输出一行进度；按 Ctrl-C、收到 SIGTERM 或中途出错时，已经问到的也先写进去，重新执行会接着做。缓存文件读回来时逐项校验，被改坏的条目当作没有缓存。
 - 退出码：被限流或连续 3 次问不成而停下来，是 3，不论前面成功过多少；没有停下来，但这次新展开的短链接（或新查的用户名）全部失败，也是 3。两种情况结果文件都照样先写出。只有一部分失败、或者只是有几条被拒绝，是 0，终端输出里写明各有几个。只剩一两个条目、对方对它们固定回 403 或 5xx 时，每次执行都会是 3，结果文件仍然可用。
 - `/@0x<地址>-<数字>` 这种形式的用户名直接当成钱包地址（`status` 是 `wallet_in_link`），没有经过接口核对。如果 Polymarket 允许用户自己起这样的名字，线索会指向别人的地址：用之前请核实。用户名能不能这样起、是否不分大小写唯一，没有验证。
 - `wallet_leads.csv` 的 `wallet` 列可以直接交给数据项目做筛选的候选清单：写进去的每个地址都校验过格式（`0x` 加 40 位小写十六进制）。线索只说明“有人在帖子里提到过这个钱包”，是否真的盈利要用成交数据核实。
@@ -442,7 +444,7 @@ https://x.com/Polymarket/status/2022343906168623112
 | `pm-info routes [--out 文件]` | 策略路线归类 |
 | `pm-info wallets export [--out 文件] [--expand-links] [--resolve-profiles] [--max-links N]` | 钱包清单；后三个参数联网找出短链接和个人主页背后的钱包 |
 
-退出码：`0` 成功；`1` 运行错误；`2` 参数错误或缺少前提（例如没有令牌、令牌被拒绝、输入文件不存在或不是 UTF-8、配置或规则文件写错、本机工具没装或没登录）；`3` 接口不可用（连不上、一直超时，对方返回 429、5xx，或本机工具被限流）；`4` 检查未通过或部分条目失败。
+退出码：`0` 成功；`1` 运行错误，或被中断（Ctrl-C、SIGTERM）；`2` 参数错误或缺少前提（例如没有令牌、令牌被拒绝、输入文件不存在或不是 UTF-8、配置或规则文件写错、本机工具没装或没登录）；`3` 接口不可用（连不上、一直超时，对方返回 429、5xx，或本机工具被限流）；`4` 检查未通过或部分条目失败。
 
 ## 配置与环境变量
 
@@ -487,7 +489,7 @@ requirements = "my_requirements.toml"
 | `out/x/verify_links.csv`、`batch_results.csv` | `url, canonical_url, post_id, status, http_status, author, published_at, completeness, note, checked_at` |
 | `out/x/search_results.csv` | `query, url, post_id, status, author, published_at, matched, matched_terms, excerpt, completeness, source, checked_at, likes, views`（后两列只有本机会话后端会填；`source` 是 `links+oembed`、`x_api_recent` 或 `cli:<工具>:<子命令>`） |
 | `out/x/search_links.txt` | `x search --source cli` 命中的帖子链接，每行一个 |
-| `out/x/collect/<UTC 日期>/` | `x collect` 的 `digest.json`、`digest.md`、`collect_summary.json`（元数据里的 `mode`、`search_ok`、`search_failed` 见“使用场景 5”） |
+| `out/x/collect/<UTC 日期>/` | `x collect` 的 `digest.json`、`digest.md`、`collect_summary.json`（元数据里的 `mode`、`search_ok`、`search_failed`、`aborted` 见“使用场景 5”）；采集中止而当天已有完整清单时另写 `digest.aborted.json`、`digest.aborted.md` |
 | `out/evidence/evidence.jsonl` | `id, doc_id, source_url, source_type, author, published_at, completeness, block_type, snippet` |
 | `out/routes/routes.md`、`routes.json` | 每份资料的主路线、全部路线、得分和依据 |
 | `out/wallets/wallet_mentions.csv` | `wallet, source_url, source_type, author, published_at, context, first_seen_at` |

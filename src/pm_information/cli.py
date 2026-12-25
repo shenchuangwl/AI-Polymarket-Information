@@ -1,6 +1,6 @@
 """pm-info 命令行。
 
-退出码：0 成功；1 运行错误；2 参数错误；3 接口不可用；4 检查未通过或部分条目失败。
+退出码：0 成功；1 运行错误或被中断；2 参数错误；3 接口不可用；4 检查未通过或部分条目失败。
 帖子的 unavailable、not_found、not_a_post 是正常结果，不算失败。
 """
 
@@ -10,15 +10,19 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from . import __version__
 from . import config as config_mod
 from . import evidence as evidence_mod
 from . import routes as routes_mod
+from . import store as store_mod
 from . import wallets as wallets_mod
 from .http import Http, NetworkError
 from .log import redact, setup
@@ -36,6 +40,14 @@ class UsageError(Exception):
 
 class CheckFailed(Exception):
     """检查未通过或部分条目失败（退出码 4）。"""
+
+
+class Terminated(KeyboardInterrupt):
+    """收到 SIGTERM（kill、timeout、关机默认发的信号）：收尾与 Ctrl-C 完全相同，只是提示不同。"""
+
+
+def _stopped_by(exc: BaseException) -> str:
+    return "收到结束信号" if isinstance(exc, Terminated) else "已中断"
 
 
 def say(*parts: Any, err: bool = False) -> None:
@@ -422,7 +434,7 @@ def cmd_x_search(ctx: Context) -> int:
     except XApiError as exc:
         if rows:                                           # 前面的关键词已经计费取回：先写下来再报错
             write_atomic(out, xs.to_csv(rows, xs.SEARCH_FIELDS))
-            say(f"出错前已取回 {len(rows)} 条，已写入结果表：{out}", err=True)
+            say(f"出错前已取回 {len(rows)} 条，已写入结果表：{out}（检索没有做完，结果不完整）", err=True)
         if exc.status in (401, 403):
             raise UsageError(str(exc)) from exc
         raise
@@ -499,7 +511,7 @@ def _x_search_cli(ctx: Context, queries: list[str], timeframe: str, variants: di
             when = "中断前" if isinstance(exc, KeyboardInterrupt) else "出错前"
             try:
                 rows, _, kept, _, _ = write()
-                say(f"{when}已取回 {len(kept)} 条，已写入结果表：{out}", err=True)
+                say(f"{when}已取回 {len(kept)} 条，已写入结果表：{out}（检索没有做完，结果不完整）", err=True)
             except Exception as failed:                    # noqa: BLE001 - 写盘失败不能盖住原来的错误
                 say(f"{when}取回的 {len(got.items)} 条没能写进结果表（{type(failed).__name__}）", err=True)
         raise
@@ -517,8 +529,17 @@ def _x_search_cli(ctx: Context, queries: list[str], timeframe: str, variants: di
     if got.failures and got.ok_calls == 0:
         raise NetworkError(f"{len(got.failures)} 次调用全部失败：{got.failures[0]}")
     if got.failures:
-        raise CheckFailed(f"有 {len(got.failures)} 次调用失败，其余结果已写入结果表")
+        raise CheckFailed(f"有 {len(got.failures)} 次调用失败，结果不完整：其余结果已写入结果表")
     return EXIT_OK
+
+
+def _has_complete_digest(path: Path) -> bool:
+    """当天是不是已经有一份没有中止的清单。没有这个文件、读不了、格式不对的都不算。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and not data.get("aborted")
 
 
 def cmd_x_collect(ctx: Context) -> int:
@@ -551,20 +572,23 @@ def cmd_x_collect(ctx: Context) -> int:
                                                     config_mod.get(cfg, "x.term_variants", {}))
         meta = {"date": started.strftime("%Y-%m-%d"), "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "timeframe": timeframe, "hours_window": st.hours_window, "mode": got.mode, "tools": got.tools,
-                "search_ok": got.search_ok, "search_failed": got.search_failed}
-        write_atomic(day / "digest.json", json.dumps({**meta, "items": entries}, ensure_ascii=False, indent=1))
-        write_atomic(day / "digest.md", xc.digest_markdown(entries, meta))
+                "search_ok": got.search_ok, "search_failed": got.search_failed, "aborted": aborted}
+        # 中止的这次只有一部分内容：当天已经有完整的清单时不去盖它，另写一份
+        stem = "digest.aborted" if aborted and _has_complete_digest(day / "digest.json") else "digest"
+        files = [f"{stem}.json", f"{stem}.md"]
+        write_atomic(day / files[0], json.dumps({**meta, "items": entries}, ensure_ascii=False, indent=1))
+        write_atomic(day / files[1], xc.digest_markdown(entries, meta))
         saved = _store_items(ctx, {"matched": selected, "all": xs.unique_items(got.items, best_score=True),
                                    "none": []}[mode], mode)
         by_cat: dict[str, int] = {}
         for e in entries:
             by_cat[e["category"]] = by_cat.get(e["category"], 0) + 1
-        summary = {**meta, "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        summary = {**meta, "digest_files": files, "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "duration_seconds": round(time.monotonic() - t0, 1), "queries": st.queries,
                    "accounts": len(st.accounts), "fallback_used": bool(got.fallback_accounts),
                    "fallback_accounts_read": got.fallback_accounts, "search_unsupported": got.unsupported,
                    "calls": backend.calls, "counts": {**counts, **backend.stats}, "by_category": by_cat,
-                   "failures": len(got.failures), "aborted": aborted, "save": mode}
+                   "failures": len(got.failures), "save": mode}
         write_atomic(day / "collect_summary.json", json.dumps(summary, ensure_ascii=False, indent=1))
         return summary, saved
 
@@ -577,11 +601,14 @@ def cmd_x_collect(ctx: Context) -> int:
             interrupted = isinstance(exc, KeyboardInterrupt)
             first = (str(exc).splitlines() or [""])[0]
             known = isinstance(exc, (NetworkError, cb.BackendSetupError))
-            reason = "已中断" if interrupted else redact(first if known else f"{type(exc).__name__}: {first}")[:200]
+            reason = _stopped_by(exc) if interrupted else redact(first if known else f"{type(exc).__name__}: {first}")[:200]
+            reason = reason or type(exc).__name__          # 不能是空的：空的表示做完了
             when = "中断前" if interrupted else "出错前"
             try:
-                summary, _ = finish(aborted=reason)        # 原因先脱敏再截短：它会写进 collect_summary.json
-                say(f"{when}已取回 {summary['counts']['fetched']} 条，已整理并写入：{day}", err=True)
+                summary, _ = finish(aborted=reason)        # 原因先脱敏再截短：它会写进清单和 collect_summary.json
+                name = summary["digest_files"][1]
+                say(f"{when}已取回 {summary['counts']['fetched']} 条，已整理并写入：{day / name}（采集没有做完，清单不完整"
+                    + ("；当天已有的完整清单没有动" if name != "digest.md" else "") + "）", err=True)
             except Exception as failed:                    # noqa: BLE001 - 写盘失败不能盖住原来的错误
                 say(f"{when}取回的 {len(got.items)} 条没能整理写盘（{type(failed).__name__}）", err=True)
         raise
@@ -1125,10 +1152,47 @@ def _service_exit(exc: Exception) -> int:
     return EXIT_ERROR
 
 
+def _on_sigterm(signum: int, frame: object) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)          # 收尾只写本地文件，很快：这期间再来一次也不打断它
+    raise Terminated
+
+
+@contextmanager
+def _sigterm_like_ctrl_c() -> Iterator[None]:
+    """命令执行期间把 SIGTERM 转成和 Ctrl-C 一样的收尾，结束时还原。信号处理只能在主线程里装，别的线程里什么都不做。"""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def _interrupt_note(args: argparse.Namespace, exc: BaseException, wrote: bool) -> str:
+    """中断之后的提示：写出过文件才说保留；重新执行是接着做还是从头开始，看是哪条命令。"""
+    resumes = (args.func is cmd_wallets_export or (args.func is cmd_github_collect and not args.refresh)
+               or getattr(args, "to", "") == "notion")     # 查询缓存、已采集的记录、Notion 的续写记录
+    return (f"{_stopped_by(exc)}；" + ("已完成的部分保留在输出目录里" if wrote else "没有写出任何文件")
+            + f"，重新执行会{'接着做' if resumes else '从头开始'}")
+
+
 def main(argv: list[str] | None = None, transport=None, sleep=None, runner=None, which=None) -> int:
     """transport、sleep、runner、which 只给离线测试用：换掉真实网络、真实等待和本机的第三方工具。"""
     args = build_parser().parse_args(argv)
     setup(args.verbose)
+    before = store_mod.files_written
+    with _sigterm_like_ctrl_c():
+        try:
+            return _run(args, transport, sleep, runner, which)
+        except KeyboardInterrupt as exc:
+            print(_interrupt_note(args, exc, store_mod.files_written > before), file=sys.stderr)
+            return EXIT_ERROR
+
+
+def _run(args: argparse.Namespace, transport, sleep, runner, which) -> int:
+    """执行一条命令，把各种错误换成退出码。中断（KeyboardInterrupt）往外抛，由 main() 收尾。"""
     ctx = None
     try:
         ctx = Context(args, transport, sleep, runner, which)
@@ -1142,9 +1206,6 @@ def main(argv: list[str] | None = None, transport=None, sleep=None, runner=None,
     except CheckFailed as exc:
         print(redact(f"未通过：{exc}"), file=sys.stderr)
         return EXIT_CHECK
-    except KeyboardInterrupt:
-        print("已中断；已完成的部分保留在输出目录里，重新执行会接着做", file=sys.stderr)
-        return EXIT_ERROR
     except re.error as exc:                                # 程序自己的正则不会错：能走到这里的只有配置或规则文件里的
         print(redact(f"参数错误：配置或规则文件里有写错的正则：{exc}（{redact(str(exc.pattern))[:60]!r}）"), file=sys.stderr)
         return EXIT_USAGE

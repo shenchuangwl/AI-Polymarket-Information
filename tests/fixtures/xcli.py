@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import textwrap
 from typing import Any, Callable
 
 from pm_information.x.cli_backend import Completed
@@ -74,6 +76,61 @@ def tw_post(pid: str, text: str = "Polymarket BTC 5min round notes", *, screen: 
 def out(items: Any, stderr: str = UPGRADE_NOTICE, code: int = 0) -> Completed:
     """opencli 的输出：标准输出是 JSON 列表。"""
     return Completed(code, json.dumps(items, ensure_ascii=False, indent=2), stderr)
+
+
+# ---- opencli 出错时的输出：照 OpenCLI 1.8.6 的源码（errors、commanderAdapter、twitter 各适配器）现造 ----
+# 标准输出是空的；标准错误里是一段 YAML；退出码按错误类型定；出错时不带升级提示
+
+OC_EXIT = {"ARGUMENT": 2, "EMPTY_RESULT": 66, "BROWSER_CONNECT": 69, "ADAPTER_LOAD": 69, "TIMEOUT": 75, "SESSION_BUSY": 75,
+           "AUTH_REQUIRED": 77, "LOGIN_WALL": 77, "CONFIG": 78}                             # 其余（COMMAND_EXEC、UNKNOWN……）是 1
+OC_HTTP = {429: "rate-limited by Twitter (session quota); retry after cooldown (typically 15-30 min)",
+           401: "auth failed (cookie expired or invalidated); re-login required",
+           403: "forbidden (cookie lacks scope, or resource is private)",
+           404: "resource not found (deleted, suspended, or private)", 503: "Twitter server error; retry later"}
+
+
+def _yaml(text: str) -> str:
+    """js-yaml 的 dump（lineWidth 120）在缩进 4 格的地方怎样写一个字符串：超过 116 个字符的按词折行（>-），本来就有换行的
+    原样分行（|-），其余写在一行里，开头或中间有特殊写法的（@、冒号加空格……）加单引号。"""
+    if len(text) > 116 and "\n" not in text:
+        return ">-\n" + textwrap.indent(textwrap.fill(text, 116, break_long_words=False, break_on_hyphens=False), "    ")
+    if "\n" in text:
+        return "|-\n" + textwrap.indent(text, "    ")
+    special = re.match(r"[-?:,\[\]{}#&*!|=>'\"%@`\s]", text) or re.search(r": | #|:$", text)
+    return "'" + text.replace("'", "''") + "'" if special else text
+
+
+def oc_err(code: str, message: str, help: str = "", exit_code: int | None = None) -> Completed:
+    status = OC_EXIT.get(code, 1) if exit_code is None else exit_code
+    text = f"ok: false\nerror:\n  code: {code}\n  message: {_yaml(message)}\n"
+    text += f"  help: {_yaml(help)}\n" if help else ""
+    text += f"  exitCode: {status}\n"
+    if code in ("SELECTOR", "EMPTY_RESULT", "ADAPTER_LOAD", "UNKNOWN"):
+        text += ("# AutoFix: re-run with --trace=retain-on-failure for trace artifact\n"
+                 "# opencli twitter search --trace retain-on-failure\n")
+    return Completed(status, "", text)
+
+
+def oc_http(status: int, operation: str = "SearchTimeline") -> Completed:
+    """接口返回错误状态码时 opencli 的输出（各适配器共用的一句话）。"""
+    reason = OC_HTTP.get(status, "possibly queryId expired, schema change, or transient")
+    return oc_err("COMMAND_EXEC", f"HTTP {status}: {operation} fetch failed — {reason}")
+
+
+def oc_not_logged_in() -> Completed:
+    return oc_err("AUTH_REQUIRED", "Not logged into x.com (no ct0 cookie)",
+                  "Please open Chrome or Chromium and log in to https://x.com")
+
+
+def oc_no_extension() -> Completed:
+    return oc_err("BROWSER_CONNECT", "Browser Bridge extension not connected",
+                  "Make sure Chrome/Chromium is open and the OpenCLI extension is enabled.\nIf not installed:\n"
+                  "  1. Download: https://github.com/jackwener/opencli/releases\n"
+                  "  2. Open chrome://extensions → Developer Mode → Load unpacked")
+
+
+def oc_no_tweets(user: str = "sample_user") -> Completed:
+    return oc_err("EMPTY_RESULT", f"@{user} has no recent tweets returned no data", "Account may be private or suspended")
 
 
 def tw_ok(data: Any, stderr: str = TW_WARNING) -> Completed:

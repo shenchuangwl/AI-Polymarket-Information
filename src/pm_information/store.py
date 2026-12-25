@@ -36,11 +36,16 @@ def _safe_id(doc_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", doc_id)[:120]
 
 
+files_written = 0                                          # 这个进程写成了多少个文件：命令被中断时，据此说明有没有东西留下来
+
+
 def write_atomic(path: Path, text: str) -> None:
+    global files_written
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+    files_written += 1
 
 
 class Store:

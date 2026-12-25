@@ -166,6 +166,8 @@ def digest_markdown(entries: list[dict], meta: Mapping) -> str:
     out = [f"# X 要点清单 {meta.get('date', '')}", "",
            f"- 时间窗：最近 {meta.get('hours_window')} 小时；共 {len(entries)} 条",
            f"- 来源：本机 {tools}（使用者自己已登录的 X 会话，只读）"]
+    if meta.get("aborted"):                                # 原因里可能有第三方的文字：与表格单元格一样转义
+        out.append(f"- 注意：这次采集中止（{_cell(meta['aborted'])}），清单不完整")
     ok, failed = meta.get("search_ok"), meta.get("search_failed") or 0
     if meta.get("mode") == "timeline_fallback":
         out.append("- 注意：站内搜索不可用，这份清单来自几个公开账号的时间线加本地关键词过滤，不是全站搜索")
